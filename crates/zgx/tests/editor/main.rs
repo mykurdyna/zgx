@@ -92,6 +92,8 @@ mod editor_read_only;
 mod editor_scroll_groups;
 #[path = "../editor_scrollbar.rs"]
 mod editor_scrollbar;
+#[path = "../editor_secure_semantics.rs"]
+mod editor_secure_semantics;
 #[path = "../editor_selection_theme.rs"]
 mod editor_selection_theme;
 #[path = "../editor_shape_reuse.rs"]

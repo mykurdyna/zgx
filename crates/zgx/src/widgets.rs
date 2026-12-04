@@ -497,6 +497,10 @@ impl Drop for ThemeUnwatch {
 /// Theme colours an editor draws in only for what it may not have: a
 /// default placeholder (`text.tertiary`), line numbers (and
 /// `text.secondary`), a composition's underline and spelling marks.
+/// What a password field shows, and tells assistive technology, for each
+/// of its characters.
+const SECURE_MASK: char = '\u{2022}';
+
 const THEMED_TERTIARY: u8 = 1;
 const THEMED_SECONDARY: u8 = 2;
 const THEMED_ACCENT: u8 = 4;
@@ -9070,14 +9074,27 @@ impl Ui {
                 }));
             }
             let mut semantics = sem.borrow_mut();
+            // A password field tells assistive technology a bullet per
+            // character, as it draws, never its text; its selection is
+            // moved onto those bullets.
+            let secure = draw_hint.secure.get();
+            let told = |offset: usize| {
+                if secure {
+                    e.slice(0..offset).chars().count() * SECURE_MASK.len_utf8()
+                } else {
+                    offset
+                }
+            };
+            let told_selection = (told(selection.anchor), told(selection.focus));
             // The text, when it changed (a long document isn't compared on a
             // scroll); the selection always.
             if draw_semantic_revision.get() == Some(e.revision()) {
-                semantics.update_text_selection(
-                    root,
-                    (selection.anchor, selection.focus),
-                    draw_read_only.get(),
-                );
+                semantics.update_text_selection(root, told_selection, draw_read_only.get());
+            } else if secure {
+                let masked: String =
+                    std::iter::repeat_n(SECURE_MASK, e.text().chars().count()).collect();
+                semantics.update_text_input(root, &masked, told_selection, draw_read_only.get());
+                draw_semantic_revision.set(Some(e.revision()));
             } else {
                 match e.long_text() {
                     // A long text shared, not copied.
