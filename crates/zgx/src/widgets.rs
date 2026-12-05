@@ -7961,7 +7961,15 @@ impl Ui {
                 },
             );
             let font = editor_font(&s, root, &font).into_owned();
-            s.set_font(text, font.clone());
+            // A password field's placeholder is a hint, not its secret: it
+            // shows as text, while the field's own text stays masked.
+            s.set_font(
+                text,
+                crate::text_layout::FontStyle {
+                    masked: font.masked && shown.is_none(),
+                    ..font.clone()
+                },
+            );
             let caret_color = draw_hint.caret.get().0.unwrap_or(color);
             s.set_kind(caret, NodeKind::Rect(caret_color));
             let wrap_width = draw_wrap.get().then_some(inner_width.max(1.));
