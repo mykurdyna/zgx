@@ -1,5 +1,6 @@
-//! A terminal's state as the bytes that make it again: fed to a fresh
-//! terminal of the same size and scrollback, they give the same cells (in
+//! A terminal's state as the bytes that make it again: fed to a terminal
+//! of the same size and scrollback, whatever it held (they start by
+//! resetting it, the palette too), they give the same cells (in
 //! the scrollback, on the screen, and on the screen not shown), the same
 //! cursor and pen, and the same modes, so output that follows reads the
 //! same in both. A session host sends them to a window attaching to one of
@@ -35,6 +36,7 @@ use std::io::Write;
 /// The bytes that make `term`'s state again in a fresh terminal.
 pub fn screen_bytes<T>(term: &Term<T>) -> Vec<u8> {
     let mut out = Vec::with_capacity(4096);
+    out.extend_from_slice(b"\x1bc\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\");
     let mode = *term.mode();
     let alt = mode.contains(TermMode::ALT_SCREEN);
     let (shown_stack, other_stack) = term.keyboard_mode_stacks();
@@ -805,6 +807,7 @@ mod tests {
             let original = session();
             original.feed(&before);
             let redrawn = session();
+            redrawn.feed(&output(&mut rng, 30));
             if let Some(what) = uncarried(&original.term()) {
                 *skipped.entry(what).or_default() += 1;
                 continue;
