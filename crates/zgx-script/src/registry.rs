@@ -1,0 +1,413 @@
+//! What scripts and native code add at the app: one registry per runtime
+//! (`Runtime::extension`, made by the first owner that adds anything),
+//! every addition held under its owner, not frozen into one load.
+//!
+//! A script is an owner by its host and its identity (`Entry::identity`:
+//! a file script's path from the app's folder, a code script's name): a
+//! whole load holds what each script it runs added (`ui.contribute`,
+//! `ui.filter`), so what a script no longer loaded had added is gone; a
+//! partial reload replaces the root script's alone. A script's additions
+//! apply at its own host's app. Native code (Rust, C, Odin) makes owners of
+//! its own (`Composition::owner`), which add and take back while the app
+//! shows, which loads leave as they are, and which apply at every host
+//! that reads the registry. The lowering reads a snapshot of it, indexed
+//! as before (`lower::Index`, `node::Slots`), so an element pays what it
+//! paid when contributions were collected per load: nothing registered,
+//! one length compare.
+//!
+//! Order on a target never comes from when an owner registered (which is
+//! load order): entries are ordered by their priority (0 unless
+//! given), then by their owner (`OwnerKey`: scripts by host and identity,
+//! then native owners by name), then as their owner added them. Where
+//! several replace one element, the last in that order shows.
+//!
+//! What changes the registry while an interface builds (a contribution's
+//! builder, a filter, a component adding through native code) waits: it
+//! applies as the build ends, all of it as one change (`Hold`).
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::rc::{Rc, Weak};
+
+use crate::node::{HookContribution, Node, Slots};
+
+/// Who added an entry. Ordered as derived: a native owner named as a
+/// script's file is still another owner.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum OwnerKey {
+    /// A script of host `host` (`Inner::id`), by its identity.
+    Script { host: u64, id: Rc<str> },
+    /// An owner native code made, by its name.
+    Native { id: Rc<str> },
+}
+
+/// What one owner added: to named slots (each with the script's name,
+/// which `ui.slot { from }` reads), and at the app's elements.
+#[derive(Default)]
+struct Owned {
+    slots: Vec<(String, Rc<str>, Rc<Node>)>,
+    hooks: Vec<Rc<HookContribution>>,
+}
+
+/// A change native code made while an interface built, applied as it
+/// ends.
+enum Change {
+    Add(u64, Rc<HookContribution>),
+    Retract(u64),
+}
+
+thread_local! {
+    /// How many builds hold changes (`Hold`), and the registries holding
+    /// some.
+    static HELD: Cell<u32> = const { Cell::new(0) };
+    static WAITING: RefCell<Vec<Weak<Registry>>> = const { RefCell::new(Vec::new()) };
+    /// Whether `WAITING` holds any: it is touched only then, since the
+    /// first touch of a thread-local that drops registers its destructor,
+    /// which allocates (glibc), on every build that holds otherwise.
+    static ANY_WAITING: Cell<bool> = const { Cell::new(false) };
+    /// The last owner's number: never one given twice, so an owner taken
+    /// back stays so, and one of another runtime is none of this one's.
+    static NUMBER: Cell<u64> = const { Cell::new(0) };
+}
+fn number() -> u64 {
+    NUMBER.with(|n| {
+        n.set(n.get() + 1);
+        n.get()
+    })
+}
+
+/// Every owner's additions, by owner and then by the number the owner was
+/// made with (`BTreeMap`: the order keys give is the order entries apply
+/// in; two native owners of one name stay two).
+pub(crate) struct Registry {
+    owners: RefCell<BTreeMap<(OwnerKey, u64), Owned>>,
+    /// Each script's owner number, by host and identity.
+    scripts: RefCell<HashMap<(u64, Rc<str>), u64>>,
+    /// Native owners not taken back, by number, with their keys.
+    native: RefCell<HashMap<u64, OwnerKey>>,
+    /// Changes waiting for the builds holding them (`Hold`).
+    pending: RefCell<Vec<Change>>,
+}
+
+impl Registry {
+    /// The runtime's registry, if any owner made it.
+    pub(crate) fn existing(runtime: &zgx::reactive::Runtime) -> Option<Rc<Registry>> {
+        runtime.existing_extension::<Registry>()
+    }
+    /// The runtime's registry, made now if it isn't.
+    pub(crate) fn of(runtime: &zgx::reactive::Runtime) -> Rc<Registry> {
+        runtime.extension(|_| Registry {
+            owners: RefCell::default(),
+            scripts: RefCell::default(),
+            native: RefCell::default(),
+            pending: RefCell::default(),
+        })
+    }
+    /// What script `identity` of `host` adds now, in place of what it
+    /// added before: its slots' contributions and its hooks, in the order
+    /// it added them.
+    pub(crate) fn register(
+        &self,
+        host: u64,
+        identity: Rc<str>,
+        slots: Vec<(String, Rc<str>, Rc<Node>)>,
+        hooks: Vec<HookContribution>,
+    ) {
+        let key = OwnerKey::Script {
+            host,
+            id: identity.clone(),
+        };
+        let existing = self
+            .scripts
+            .borrow()
+            .get(&(host, identity.clone()))
+            .copied();
+        if slots.is_empty() && hooks.is_empty() {
+            if let Some(n) = existing {
+                self.scripts.borrow_mut().remove(&(host, identity));
+                let gone = self.owners.borrow_mut().remove(&(key, n));
+                drop(gone);
+            }
+            return;
+        }
+        let n = existing.unwrap_or_else(number);
+        self.scripts
+            .borrow_mut()
+            .insert((host, identity.clone()), n);
+        let hooks = hooks
+            .into_iter()
+            .map(|mut hook| {
+                hook.key = identity.clone();
+                Rc::new(hook)
+            })
+            .collect();
+        let was = self
+            .owners
+            .borrow_mut()
+            .insert((key, n), Owned { slots, hooks });
+        // Dropped outside the borrow: what it held (a script's functions)
+        // may run code as it goes.
+        drop(was);
+    }
+    /// Every script's additions of `host` gone, as a whole load begins
+    /// again or the host goes; native owners stay.
+    pub(crate) fn clear_scripts(&self, host: u64) {
+        let gone: Vec<Owned> = {
+            let mut scripts = self.scripts.borrow_mut();
+            let mut owners = self.owners.borrow_mut();
+            let mine: Vec<(u64, Rc<str>)> = scripts
+                .keys()
+                .filter(|(of, _)| *of == host)
+                .cloned()
+                .collect();
+            mine.into_iter()
+                .filter_map(|(of, id)| {
+                    let n = scripts.remove(&(of, id.clone()))?;
+                    owners.remove(&(OwnerKey::Script { host: of, id }, n))
+                })
+                .collect()
+        };
+        drop(gone);
+    }
+    /// `host` gone: its scripts' additions with it.
+    pub(crate) fn forget_host(&self, host: u64) {
+        self.clear_scripts(host);
+    }
+    /// A new owner for native code, named `name` (its place in the order
+    /// among native owners).
+    pub(crate) fn owner(&self, name: &str) -> u64 {
+        let n = number();
+        let key = OwnerKey::Native { id: name.into() };
+        self.native.borrow_mut().insert(n, key.clone());
+        self.owners.borrow_mut().insert((key, n), Owned::default());
+        n
+    }
+    /// The name of native owner `owner`, if it is one of this registry's
+    /// not taken back.
+    pub(crate) fn name(&self, owner: u64) -> Option<Rc<str>> {
+        match self.native.borrow().get(&owner)? {
+            OwnerKey::Native { id } => Some(id.clone()),
+            OwnerKey::Script { .. } => None,
+        }
+    }
+    /// `hook` added by native owner `owner`, now or as the builds running
+    /// end; whether it was now.
+    pub(crate) fn add(self: &Rc<Self>, owner: u64, mut hook: HookContribution) -> bool {
+        if let Some(name) = self.name(owner) {
+            hook.key = name;
+        }
+        self.change(Change::Add(owner, Rc::new(hook)))
+    }
+    /// `hook` added by script `identity` of `host` while its app shows (not
+    /// as it loads): now, or as the builds running end. A whole load of the
+    /// host, or a reload of the script, takes it back with the rest.
+    pub(crate) fn add_script(
+        self: &Rc<Self>,
+        host: u64,
+        identity: Rc<str>,
+        mut hook: HookContribution,
+    ) {
+        let n = {
+            let mut scripts = self.scripts.borrow_mut();
+            match scripts.get(&(host, identity.clone())) {
+                Some(n) => *n,
+                None => {
+                    let n = number();
+                    scripts.insert((host, identity.clone()), n);
+                    let key = OwnerKey::Script {
+                        host,
+                        id: identity.clone(),
+                    };
+                    self.owners.borrow_mut().insert((key, n), Owned::default());
+                    n
+                }
+            }
+        };
+        hook.key = identity;
+        if self.change(Change::Add(n, Rc::new(hook))) {
+            self.changed();
+        }
+    }
+    /// Native owner `owner`'s additions taken back and the owner ended (at
+    /// once: later calls with it are refused), what it added gone now or
+    /// as the builds running end; whether it went now.
+    pub(crate) fn retract(self: &Rc<Self>, owner: u64) -> bool {
+        self.native.borrow_mut().remove(&owner);
+        self.change(Change::Retract(owner))
+    }
+    fn change(self: &Rc<Self>, change: Change) -> bool {
+        if HELD.with(Cell::get) > 0 {
+            self.pending.borrow_mut().push(change);
+            ANY_WAITING.with(|any| any.set(true));
+            WAITING.with(|waiting| {
+                let mut waiting = waiting.borrow_mut();
+                if !waiting
+                    .iter()
+                    .any(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(self)))
+                {
+                    waiting.push(Rc::downgrade(self));
+                }
+            });
+            return false;
+        }
+        self.apply(change);
+        true
+    }
+    fn apply(&self, change: Change) {
+        match change {
+            Change::Add(owner, hook) => {
+                let mut owners = self.owners.borrow_mut();
+                if let Some((_, owned)) = owners.iter_mut().find(|((_, n), _)| *n == owner) {
+                    owned.hooks.push(hook);
+                }
+            }
+            Change::Retract(owner) => {
+                let gone = {
+                    let mut owners = self.owners.borrow_mut();
+                    let key = owners.keys().find(|(_, n)| *n == owner).cloned();
+                    key.and_then(|key| owners.remove(&key))
+                };
+                // Outside the borrow: what it held may run code as it goes.
+                drop(gone);
+            }
+        }
+    }
+    /// Every host on its runtime that has loaded told that it changed:
+    /// each shows it where it applies.
+    pub(crate) fn changed(&self) {
+        for host in hosts_of(self) {
+            crate::ScriptHost(host).composition_changed();
+        }
+    }
+    /// What applies at `host`'s app (its scripts' and every native owner's),
+    /// indexed for the lowering, each in the registry's order.
+    pub(crate) fn snapshot(&self, host: u64) -> (Slots, crate::lower::Index) {
+        let mut slots = Slots::new();
+        let mut hooks: Vec<(i32, Rc<HookContribution>)> = Vec::new();
+        let owners = self.owners.borrow();
+        let applying = owners.iter().filter(|((key, _), _)| match key {
+            OwnerKey::Script { host: of, .. } => *of == host,
+            OwnerKey::Native { .. } => true,
+        });
+        for (_, owned) in applying {
+            for (slot, name, node) in &owned.slots {
+                slots.entry(slot.clone()).or_default().push((
+                    name.clone(),
+                    node.clone(),
+                    Rc::default(),
+                ));
+            }
+            hooks.extend(owned.hooks.iter().map(|hook| (hook.priority, hook.clone())));
+        }
+        drop(owners);
+        // Stable: within one priority, by owner, then as added.
+        hooks.sort_by_key(|(priority, _)| *priority);
+        let mut indexed = crate::lower::Index::default();
+        indexed.extend(hooks.into_iter().map(|(_, hook)| hook));
+        (slots, indexed)
+    }
+}
+
+/// While one lives, changes native code makes to a registry wait (an
+/// interface is building from it); as the last ends, each registry's apply
+/// as one change and its hosts show it.
+pub(crate) struct Hold(());
+impl Hold {
+    pub(crate) fn new() -> Hold {
+        HELD.with(|held| held.set(held.get() + 1));
+        Hold(())
+    }
+}
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let held = HELD.with(|held| {
+            held.set(held.get() - 1);
+            held.get()
+        });
+        if held > 0 || !ANY_WAITING.with(|any| any.replace(false)) {
+            return;
+        }
+        let waiting = WAITING.with(|waiting| std::mem::take(&mut *waiting.borrow_mut()));
+        for registry in waiting.iter().filter_map(Weak::upgrade) {
+            let pending = std::mem::take(&mut *registry.pending.borrow_mut());
+            if pending.is_empty() {
+                continue;
+            }
+            // Held again while it applies: what a host builds as it is
+            // told waits for the next.
+            let again = Hold::new();
+            for change in pending {
+                registry.apply(change);
+            }
+            registry.changed();
+            drop(again);
+        }
+    }
+}
+
+/// A host among the thread's that have loaded, linked in place (`Inner`
+/// holds it): a registry made after they loaded, or changed while they
+/// show, finds them with nothing allocated as they load.
+#[derive(Default)]
+pub(crate) struct HostLink {
+    prev: Cell<*const crate::Inner>,
+    next: Cell<*const crate::Inner>,
+    linked: Cell<bool>,
+}
+thread_local! {
+    /// The first of the thread's hosts that have loaded (`HostLink`).
+    static FIRST_HOST: Cell<*const crate::Inner> = const { Cell::new(std::ptr::null()) };
+}
+/// `host` among the thread's hosts, if it isn't.
+pub(crate) fn link(host: &Rc<crate::Inner>) {
+    let link = &host.link;
+    if link.linked.get() {
+        return;
+    }
+    let me = Rc::as_ptr(host);
+    let first = FIRST_HOST.with(Cell::get);
+    link.prev.set(std::ptr::null());
+    link.next.set(first);
+    if !first.is_null() {
+        // SAFETY: a linked host is live: it unlinks as it drops.
+        unsafe { &*first }.link.prev.set(me);
+    }
+    FIRST_HOST.with(|f| f.set(me));
+    link.linked.set(true);
+}
+/// `host` no longer among them: as it drops, or moves (`configure`).
+pub(crate) fn unlink(host: &crate::Inner) {
+    let link = &host.link;
+    if !link.linked.replace(false) {
+        return;
+    }
+    let (prev, next) = (link.prev.get(), link.next.get());
+    if prev.is_null() {
+        FIRST_HOST.with(|f| f.set(next));
+    } else {
+        // SAFETY: as in `link`.
+        unsafe { &*prev }.link.next.set(next);
+    }
+    if !next.is_null() {
+        // SAFETY: as in `link`.
+        unsafe { &*next }.link.prev.set(prev);
+    }
+}
+/// The thread's hosts that have loaded on `registry`'s runtime.
+pub(crate) fn hosts_of(registry: &Registry) -> Vec<Rc<crate::Inner>> {
+    let mut hosts = Vec::new();
+    let mut at = FIRST_HOST.with(Cell::get);
+    while !at.is_null() {
+        // SAFETY: a linked host is live (it unlinks first as it drops),
+        // its pointer one `Rc::as_ptr` gave: a count more for the handle.
+        let host = unsafe {
+            Rc::increment_strong_count(at);
+            Rc::from_raw(at)
+        };
+        at = host.link.next.get();
+        if Registry::existing(&host.runtime).is_some_and(|r| std::ptr::eq(&*r, registry)) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}

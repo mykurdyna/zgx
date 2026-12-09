@@ -1,14 +1,38 @@
 use zgx::scene::*;
 use zgx_gpu::GpuRenderer;
-// These tests create independent devices on the same adapter. Keep their resource
-// lifetimes separate rather than multiplying driver threads/caches by the test
-// runner's CPU count. Tests that exercise shared devices still create multiple
-// renderers within one fixture.
-fn gpu_fixture() -> std::sync::MutexGuard<'static, ()> {
-    static DEVICE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    DEVICE_TEST
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+// These tests create independent devices on the same adapter. Bound concurrent
+// device lifetimes to at most 4 (rather than serializing to 1 or multiplying
+// driver threads/caches by a 32-core host).
+struct GpuFixture;
+
+impl Drop for GpuFixture {
+    fn drop(&mut self) {
+        let (lock, cvar) = gpu_slots();
+        *lock.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        cvar.notify_one();
+    }
+}
+
+fn gpu_slots() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+    static SLOTS: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let limit = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4);
+        (std::sync::Mutex::new(limit), std::sync::Condvar::new())
+    })
+}
+
+fn gpu_fixture() -> GpuFixture {
+    let (lock, cvar) = gpu_slots();
+    let mut free = lock.lock().unwrap_or_else(|p| p.into_inner());
+    while *free == 0 {
+        free = cvar.wait(free).unwrap_or_else(|p| p.into_inner());
+    }
+    *free -= 1;
+    GpuFixture
 }
 fn fixed(w: f32, h: f32) -> Style {
     Style {
@@ -300,8 +324,13 @@ fn image_and_svg_decoding_are_bounded_and_alpha_correct() {
 fn text_metrics_match_editor_line_pitch() {
     let _gpu_fixture = gpu_fixture();
     let mut fonts = cosmic_text::FontSystem::new();
-    assert_eq!(zgx_gpu::measure_text(&mut fonts, "", 14., None).1, 20.);
-    assert_eq!(zgx_gpu::measure_text(&mut fonts, "a\nb", 14., None).1, 40.);
+    // `normal`: the default face's own pitch (`line_pitch_is_the_fonts_own`).
+    let pitch = zgx_gpu::text::line_pitch(&mut fonts, &Default::default(), 14.);
+    assert_eq!(zgx_gpu::measure_text(&mut fonts, "", 14., None).1, pitch);
+    assert_eq!(
+        zgx_gpu::measure_text(&mut fonts, "a\nb", 14., None).1,
+        2. * pitch
+    );
 }
 
 #[test]
@@ -501,7 +530,8 @@ fn shaped_hit_caret_and_disjoint_bidi_selection_use_visual_clusters() {
         assert!([0, 3, 4].contains(&cursor.byte_index));
     }
     let lines = ShapedText::new(&mut fonts, "a\r\nb", 14., None);
-    assert_eq!(lines.hit_test(0., 25.).unwrap().byte_index, 3);
+    let pitch = zgx_gpu::text::line_pitch(&mut fonts, &Default::default(), 14.);
+    assert_eq!(lines.hit_test(0., pitch + 5.).unwrap().byte_index, 3);
     assert_eq!(
         lines
             .caret(TextCursor {
@@ -510,7 +540,7 @@ fn shaped_hit_caret_and_disjoint_bidi_selection_use_visual_clusters() {
             })
             .unwrap()
             .y,
-        20.
+        pitch
     );
 }
 
@@ -518,6 +548,7 @@ fn shaped_hit_caret_and_disjoint_bidi_selection_use_visual_clusters() {
 fn scene_installs_native_text_geometry() {
     let _gpu_fixture = gpu_fixture();
     let fonts = std::rc::Rc::new(std::cell::RefCell::new(cosmic_text::FontSystem::new()));
+    let pitch = zgx_gpu::text::line_pitch(&mut fonts.borrow_mut(), &Default::default(), 14.);
     let mut scene = Scene::new(100., 100.);
     scene.set_text_shaper(
         move |text: &str, size: f32, width: Option<f32>| -> Box<dyn zgx::text_layout::TextLayout> {
@@ -531,7 +562,7 @@ fn scene_installs_native_text_geometry() {
     );
     let layout = scene.shape_text("אבג", 14., None);
     assert!(layout.caret(0).x > layout.caret(6).x);
-    assert_eq!(scene.measure_text("a\nb", 14., None).1, 40.);
+    assert_eq!(scene.measure_text("a\nb", 14., None).1, 2. * pitch);
 }
 
 #[test]
@@ -769,13 +800,15 @@ fn layer_texture_budget_rasterizes_coarser_and_recovers_after_removal() {
 fn image_count_budget_leaves_images_out_and_recovers_after_removal() {
     let _gpu_fixture = gpu_fixture();
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
+    // A budget of 64 does what 16,384 does (the next test holds that many).
+    gpu.debug_set_max_images(64);
     let mut scene = Scene::new(8., 8.);
     let stack = scene.append(
         scene.root(),
         NodeKind::Container(Layout::Overlay),
         fixed(8., 8.),
     );
-    let images: Vec<_> = (0..16_385)
+    let images: Vec<_> = (0..65)
         .map(|_| {
             let image = zgx::image::ImageData::new(1, 1, vec![255, 0, 0, 255]).unwrap();
             scene.append(
@@ -2568,7 +2601,16 @@ fn inherited_line_height_reflows_glyphs_and_editor_without_rasterizing_again() {
     };
     let (initial, _) = render(&ui, &mut gpu);
     let mut previous = initial.clone();
-    for (height, expected) in [(Some(40.), 40.), (Some(12.), 12.), (None, 28.)] {
+    // `normal`: the monospaced face's own pitch at 20.
+    let normal = zgx_gpu::text::line_pitch(
+        &mut gpu.text_system().borrow_mut(),
+        &zgx::text_layout::FontStyle {
+            family: FontFamily::Monospace,
+            ..Default::default()
+        },
+        20.,
+    );
+    for (height, expected) in [(Some(40.), 40.), (Some(12.), 12.), (None, normal)] {
         pitch.set(height);
         let (pixels, stats) = render(&ui, &mut gpu);
         assert!(
@@ -7504,17 +7546,20 @@ fn large_photos_in_small_cards_hold_their_cards_pixels() {
     use zgx::image::ImageData;
     let _gpu_fixture = gpu_fixture();
     let (w, h) = (4000usize, 3000usize);
+    // Red `shade`, green across, blue down (each row of a blue made once:
+    // 12 million pixels one at a time took a second unoptimized).
     let photo = |shade: u8| {
-        let pixels: Vec<u8> = (0..w * h)
-            .flat_map(|p| {
-                [
-                    shade,
-                    ((p % w) * 255 / w) as u8,
-                    ((p / w) * 255 / h) as u8,
-                    255,
-                ]
-            })
-            .collect();
+        let mut rows: Vec<Option<Vec<u8>>> = vec![None; 256];
+        let mut pixels = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            let blue = y * 255 / h;
+            let row = rows[blue].get_or_insert_with(|| {
+                (0..w)
+                    .flat_map(|x| [shade, (x * 255 / w) as u8, blue as u8, 255])
+                    .collect()
+            });
+            pixels.extend_from_slice(row);
+        }
         Arc::new(ImageData::new(w as u32, h as u32, pixels).unwrap())
     };
     let mut gpu = GpuRenderer::new(1400, 1000).unwrap();

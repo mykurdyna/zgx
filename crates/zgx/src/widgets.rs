@@ -748,10 +748,12 @@ struct CodeAtoms {
     /// Called after each draw (`EditorHandle::on_drawn`): what follows its
     /// atoms under the pointer as a scroll or a new layout moves them.
     on_drawn: RefCell<Option<Box<dyn FnMut()>>>,
-    /// How its atoms show (`EditorHandle::set_atom_style`), and the atoms'
-    /// and text's revisions the line cache's atom spans are of.
+    /// How its atoms show (`EditorHandle::set_atom_style`), the atoms' and
+    /// text's revisions the line cache's atom spans are of, and whether they
+    /// were mapped for an active IME composition.
     atom_style: RefCell<Option<std::sync::Arc<crate::editor_atom_style::AtomStyle>>>,
     atom_spans_of: Cell<Option<(u64, u64)>>,
+    atom_spans_preedit: Cell<bool>,
     /// Its atoms' icons, shown: each node (Svg or Panel well wrapping Svg) and what it shows.
     atom_icons: RefCell<Vec<ShownAtomIcon>>,
     /// How its atoms go on the clipboard beyond the app and come back
@@ -1059,6 +1061,27 @@ type Washed = (std::ops::Range<usize>, Color, Option<f32>, Option<f32>);
 /// them, by start: an atom's wash its own or the text area's `wash`, each
 /// with its own padding down (an atom's `padding[2]`, a chip's) and corners
 /// (an atom's own, else the text area's atom style's; a chip's).
+/// An atom's byte range in committed text mapped into display text while an
+/// IME preedit replaces `selection` with `preedit_len` bytes; `None` if the
+/// composition overlaps the atom.
+#[inline]
+fn display_atom_range(
+    atom: &std::ops::Range<usize>,
+    selection: &std::ops::Range<usize>,
+    preedit_len: Option<usize>,
+) -> Option<std::ops::Range<usize>> {
+    let Some(preedit_len) = preedit_len else {
+        return Some(atom.clone());
+    };
+    if atom.end <= selection.start {
+        Some(atom.clone())
+    } else if atom.start >= selection.end {
+        let base = selection.start + preedit_len;
+        Some(base + (atom.start - selection.end)..base + (atom.end - selection.end))
+    } else {
+        None
+    }
+}
 #[cold]
 #[inline(never)]
 fn washed_atoms(
@@ -1068,11 +1091,14 @@ fn washed_atoms(
     plain: &[(std::ops::Range<usize>, Color)],
     chips: Vec<(std::ops::Range<usize>, Color, f32, f32)>,
 ) -> Vec<Washed> {
+    let selection = e.selection().range();
+    let preedit_len = e.preedit().map(|preedit| preedit.text.len());
     let mut marked: Vec<Washed> = e
         .atoms()
         .iter()
         .filter_map(|atom| {
             let color = atom.wash.or(wash)?;
+            let range = display_atom_range(&atom.range, &selection, preedit_len)?;
             let own = atom.style.as_deref();
             let py = own
                 .and_then(|own| own.padding)
@@ -1081,7 +1107,7 @@ fn washed_atoms(
             let radius = own
                 .and_then(|own| own.radius)
                 .or_else(|| base_style.and_then(|b| b.radius));
-            Some((atom.range.clone(), color, py, radius))
+            Some((range, color, py, radius))
         })
         .collect();
     marked.extend(
@@ -1161,23 +1187,40 @@ fn follow_atom_styles(code: &CodeHint, hint: &EditorHint, e: &TextEditor) {
     let atoms = e.atoms();
     if style.is_none() && !atoms.iter().any(|atom| atom.style.is_some()) {
         if code.atom_spans_of.replace(None).is_some() {
+            code.atom_spans_preedit.set(false);
             hint.line_cache().set_atom_spans(None);
         }
         return;
     }
+    let selection = e.selection().range();
+    let preedit_len = e.preedit().map(|preedit| preedit.text.len());
     let key = (e.atoms_revision(), e.revision());
-    if code.atom_spans_of.get() == Some(key) {
+    if preedit_len.is_none()
+        && !code.atom_spans_preedit.get()
+        && code.atom_spans_of.get() == Some(key)
+    {
         return;
     }
     code.atom_spans_of.set(Some(key));
+    code.atom_spans_preedit.set(preedit_len.is_some());
     let base = style.as_deref().cloned().unwrap_or_default();
     let text = e.text();
     let mut spans = Vec::new();
     let lines = hint.line_cache();
     let mut name = |look| lines.look(look);
     for atom in atoms {
+        let Some(display_range) = display_atom_range(&atom.range, &selection, preedit_len) else {
+            continue;
+        };
+        let from = spans.len();
         base.under(atom.style.as_deref())
             .spans(&text, atom.range.clone(), &mut spans, &mut name);
+        if display_range.start != atom.range.start {
+            for (range, _) in &mut spans[from..] {
+                range.start = display_range.start + (range.start - atom.range.start);
+                range.end = display_range.start + (range.end - atom.range.start);
+            }
+        }
     }
     spans.sort_by_key(|(range, _)| range.start);
     hint.line_cache()
@@ -2417,13 +2460,19 @@ impl EditorHandle {
             return false;
         }
         let bounds = scene.bounds(self.node);
-        let next = (
-            Rect::new(0., 0., bounds.width, bounds.height),
-            scene.style(self.node),
-            scene.text_shaper_revision(),
-            scene.content_insets(self.node),
+        let style = scene.style(self.node);
+        let shaper = scene.text_shaper_revision();
+        let insets = scene.content_insets(self.node);
+        let changed = self.geometry.borrow().as_ref().is_none_or(
+            |(prev_rect, prev_style, prev_shaper, prev_insets)| {
+                resized(
+                    (prev_rect.width, prev_rect.height),
+                    (bounds.width, bounds.height),
+                ) || *prev_style != style
+                    || *prev_shaper != shaper
+                    || *prev_insets != insets
+            },
         );
-        let changed = self.geometry.borrow().as_ref() != Some(&next);
         drop(scene);
         if changed {
             self.preferred_x.set(None);
@@ -4780,7 +4829,13 @@ impl Ui {
             return;
         };
         let now = self.popup_infos();
-        if signal.with_untracked(|was| *was != now) {
+        if signal.with_untracked(|was| {
+            was.len() != now.len()
+                || was
+                    .iter()
+                    .zip(&now)
+                    .any(|(a, b)| a.role != b.role || moved(a.rect, b.rect))
+        }) {
             signal.set(now);
         }
     }
@@ -5851,6 +5906,9 @@ impl Ui {
         if self.storage.preparing_frame.get() {
             return Ok(());
         }
+        // Drain any folded-row drag-end notifications deferred during a caught
+        // panic unwind before settling geometry for the next frame or event.
+        self.input.flush_deferred_drag_end();
         // A new pixel scale (the window moved to another display) places
         // scroll content afresh from the offsets it was scrolled to.
         let scale = self.scene.borrow().pixel_scale();
@@ -6075,10 +6133,7 @@ impl Ui {
             Ok(found) => found,
             // Not built: shown, and looked for again as it is.
             Err((list, row)) => {
-                if let Some(reveal) = self.storage.list_reveals.borrow().get(&list) {
-                    let serial = reveal.with_untracked(|r| r.0).wrapping_add(1);
-                    reveal.set((serial, row, crate::compose::RowAlign::Nearest));
-                }
+                self.reveal_row(list, row);
                 trail.tries += 1;
                 *self.storage.refocus_trail.borrow_mut() = Some(Box::new((root, refocus)));
                 return;
@@ -6278,10 +6333,11 @@ impl Ui {
         true
     }
     fn reveal_row(&self, list: NodeId, row: usize) {
-        if let Some(reveal) = self.storage.list_reveals.borrow().get(&list) {
-            let serial = reveal.with_untracked(|r| r.0).wrapping_add(1);
-            reveal.set((serial, row, crate::compose::RowAlign::Nearest));
-        }
+        let Some(reveal) = self.storage.list_reveals.borrow().get(&list).cloned() else {
+            return;
+        };
+        let serial = reveal.with_untracked(|r| r.0).wrapping_add(1);
+        reveal.set((serial, row, crate::compose::RowAlign::Nearest));
     }
     /// Focus what `tab_into_next_row` asked for, once its row is built: its
     /// first focusable node, its last backward; a row with none, the next
@@ -8590,6 +8646,8 @@ impl Ui {
                     if atoms.atom_spans_of.get().is_some() {
                         let base = atoms.atom_style.borrow().clone();
                         let text = e.text();
+                        let sel_range = selection.range();
+                        let preedit_len = e.preedit().map(|preedit| preedit.text.len());
                         for atom in e.atoms() {
                             let icon = atom
                                 .style
@@ -8599,16 +8657,21 @@ impl Ui {
                             let Some(icon) = icon else {
                                 continue;
                             };
-                            let Some(first) = text
+                            let Some(display_range) =
+                                display_atom_range(&atom.range, &sel_range, preedit_len)
+                            else {
+                                continue;
+                            };
+                            let Some(first_len) = text
                                 .get(atom.range.clone())
                                 .and_then(|label| label.chars().next())
-                                .map(|c| atom.range.start + c.len_utf8())
+                                .map(char::len_utf8)
                             else {
                                 continue;
                             };
                             let Some(r) = layout
                                 .selection_within(
-                                    atom.range.start..first,
+                                    display_range.start..display_range.start + first_len,
                                     scroll.1 - inner_height,
                                     scroll.1 + 2. * inner_height,
                                 )
@@ -12172,7 +12235,7 @@ fn moved(told: Rect, now: Rect) -> bool {
 /// equals nothing), so one would keep layout from settling: layout
 /// doesn't make one.
 #[inline]
-fn same_length(told: f32, now: f32) -> bool {
+pub(crate) fn same_length(told: f32, now: f32) -> bool {
     (told - now).abs() < SIZE_NOISE || told == now
 }
 
@@ -13164,6 +13227,69 @@ mod bounds_observer_tests {
         assert!(resized((f32::INFINITY, 40.), (100., 40.)));
     }
 
+    #[test]
+    fn editor_refresh_ignores_sub_noise_rounding_and_refreshes_on_real_resize() {
+        let mut ui = Ui::new(400., 200.);
+        let parent = ui.container(ui.root(), Layout::Row, fixed(200., 40.));
+        let value = ui.signal("hello".to_string());
+        let editor = ui.text_input(parent, "Field", value, 0., false);
+        ui.scene.borrow_mut().set_style(
+            editor.node,
+            Style {
+                flex_grow: 1.,
+                ..Default::default()
+            },
+        );
+        ui.try_prepare_frame().unwrap();
+        assert!(!editor.refresh_if_resized(false), "settled after frame");
+
+        // Sub-SIZE_NOISE rounding change on the parent width should not re-trigger editor layout.
+        ui.scene
+            .borrow_mut()
+            .set_style(parent, fixed(200. + 2e-5, 40.));
+        ui.scene.borrow_mut().prepare_layout();
+        assert!(
+            !editor.refresh_if_resized(false),
+            "sub-noise float delta must not trigger refresh"
+        );
+
+        // A real resize triggers refresh and settles on the next check.
+        ui.scene.borrow_mut().set_style(parent, fixed(260., 40.));
+        ui.scene.borrow_mut().prepare_layout();
+        assert!(editor.refresh_if_resized(false), "real resize refreshes");
+        assert!(!editor.refresh_if_resized(false), "settled after refresh");
+    }
+
+    #[test]
+    fn popup_observation_ignores_sub_noise_rect_rounding() {
+        let mut ui = Ui::new(400., 200.);
+        let popup = ui.container(ui.root(), Layout::Overlay, fixed(80., 30.));
+        let open = ui.signal(true);
+        ui.storage.popups.borrow_mut().push((popup, open));
+        let popups = ui.observe_popups();
+        let notifications = Rc::new(Cell::new(0));
+        let seen = notifications.clone();
+        ui.bind(ui.root(), move || {
+            popups.with(|_| seen.set(seen.get() + 1));
+        });
+        ui.try_prepare_frame().unwrap();
+        let baseline = notifications.get();
+
+        // Jitter below SIZE_NOISE does not notify popup observers.
+        ui.scene
+            .borrow_mut()
+            .set_transform(popup, Transform { x: 2e-5, y: 0. });
+        ui.try_prepare_frame().unwrap();
+        assert_eq!(notifications.get(), baseline);
+
+        // Real movement does notify popup observers.
+        ui.scene
+            .borrow_mut()
+            .set_transform(popup, Transform { x: 10., y: 0. });
+        ui.try_prepare_frame().unwrap();
+        assert_eq!(notifications.get(), baseline + 1);
+    }
+
     /// A hook can hold a script's whole VM: it goes with its editor.
     #[test]
     fn a_paste_hook_goes_with_its_editor() {
@@ -13434,6 +13560,163 @@ struct RowFocus {
     backward: bool,
     /// Where Tab would have gone: past the list's last row that way.
     otherwise: Option<NodeId>,
+}
+
+#[cfg(test)]
+mod border_scale_tests {
+    use super::Ui;
+    use crate::compose::prelude::*;
+    use crate::scene::{Color, Layout, NodeKind, QuadStyle, Scene, Style};
+
+    fn panel(width: f32) -> NodeKind {
+        NodeKind::Panel {
+            layout: Layout::Overlay,
+            quad: QuadStyle {
+                border_width: width,
+                border_color: Color(0, 0, 0, 255),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A fractional border given again as it was (a script's update), at a
+    /// scale that rounds it: the same kind held, nothing to lay out.
+    #[test]
+    fn the_same_fractional_border_given_again_lays_out_nothing() {
+        let mut scene = Scene::new(200., 200.);
+        scene.set_pixel_scale(1.);
+        let id = scene.append(
+            scene.root(),
+            panel(0.5),
+            Style {
+                width: Some(50.),
+                height: Some(50.),
+                ..Default::default()
+            },
+        );
+        scene.flush();
+        let (measures, passes) = (scene.measure_calls, scene.layout_passes());
+        for _ in 0..10 {
+            scene.set_kind(id, panel(0.5));
+            scene.flush();
+        }
+        assert_eq!(
+            (scene.measure_calls, scene.layout_passes()),
+            (measures, passes),
+            "laid out again"
+        );
+    }
+
+    /// Their given borders go with their boxes: none kept once they are
+    /// gone, and none at all with no pixel scale set.
+    #[test]
+    fn given_borders_go_with_their_boxes() {
+        let mut scene = Scene::new(200., 200.);
+        let root = scene.root();
+        let plain: Vec<_> = (0..100)
+            .map(|_| scene.append(root, panel(0.5), Style::default()))
+            .collect();
+        assert_eq!(scene.authored_borders_len(), 0, "no scale: nothing kept");
+        for id in plain {
+            scene.remove(id);
+        }
+        scene.set_pixel_scale(1.);
+        let ids: Vec<_> = (0..1000)
+            .map(|index| scene.append(root, panel(0.25 + index as f32 * 0.0005), Style::default()))
+            .collect();
+        scene.flush();
+        // (Each under a device pixel: every one rounds, and is kept.)
+        assert_eq!(scene.authored_borders_len(), 1000);
+        for id in ids {
+            scene.remove(id);
+        }
+        scene.flush();
+        assert_eq!(scene.authored_borders_len(), 0, "gone with their boxes");
+    }
+
+    /// Measures and arranges a frame takes after the pixel scale goes from
+    /// 1x to 2x, over 200 bordered boxes of which `rounded` have a border
+    /// (1.5) that 1x and 2x round differently; the rest's (1) is whole at
+    /// both.
+    fn relaid(rounded: usize) -> (u64, u64) {
+        let mut ui = Ui::new(400., 4000.);
+        let boxes = (0..200).map(|index| {
+            let width = if index < rounded { 1.5 } else { 1. };
+            div()
+                .size(100., 10.)
+                .border(width)
+                .border_color(crate::scene::Color(0, 0, 0, 255))
+                .child(div().size(4., 4.))
+        });
+        let _view = ui.mount(column().children(boxes));
+        ui.scene.borrow_mut().set_pixel_scale(1.);
+        for _ in 0..2 {
+            ui.prepare_frame();
+            ui.scene.borrow_mut().flush();
+        }
+        let before = {
+            let scene = ui.scene.borrow();
+            (scene.measure_calls, scene.arrange_calls)
+        };
+        ui.scene.borrow_mut().set_pixel_scale(2.);
+        ui.prepare_frame();
+        ui.scene.borrow_mut().flush();
+        let scene = ui.scene.borrow();
+        (
+            scene.measure_calls - before.0,
+            scene.arrange_calls - before.1,
+        )
+    }
+
+    #[test]
+    fn a_pixel_scale_lays_out_again_only_boxes_whose_border_it_rounds() {
+        assert_eq!(relaid(0), (0, 0), "no border rounds otherwise: nothing");
+        // Each box whose border rounds otherwise lays out alone (its size
+        // is its own), with its child: never the column or the other boxes.
+        assert_eq!(relaid(1), (2, 2), "one box");
+        assert_eq!(relaid(10), (20, 20), "ten boxes");
+    }
+
+    /// A box sized by what it holds grows with its rounded border, so its
+    /// column lays out again: where its next sibling goes, and its own size.
+    #[test]
+    fn a_box_its_border_resizes_lays_out_its_ancestors_again() {
+        let mut ui = Ui::new(400., 400.);
+        let view = ui.mount(
+            column().children([
+                div()
+                    .border(1.5)
+                    .border_color(crate::scene::Color(0, 0, 0, 255))
+                    .child(div().size(4., 4.)),
+                div().size(10., 10.),
+            ]),
+        );
+        ui.scene.borrow_mut().set_pixel_scale(1.);
+        let place = |ui: &mut Ui| {
+            ui.prepare_frame();
+            ui.scene.borrow_mut().flush();
+            let scene = ui.scene.borrow();
+            let [first, next] = scene.children(view.node())[..] else {
+                panic!("two boxes")
+            };
+            (
+                scene.bounds(first).height,
+                scene.bounds(next).y - scene.bounds(view.node()).y,
+            )
+        };
+        assert_eq!(place(&mut ui), (6., 6.), "1x: a pixel's border round its 4");
+        let measures = ui.scene.borrow().measure_calls;
+        ui.scene.borrow_mut().set_pixel_scale(2.);
+        assert_eq!(
+            place(&mut ui),
+            (7., 7.),
+            "2x: 1.5 round its 4, its sibling below"
+        );
+        assert!(
+            ui.scene.borrow().measure_calls - measures >= 3,
+            "the column with it"
+        );
+    }
 }
 
 #[cfg(test)]

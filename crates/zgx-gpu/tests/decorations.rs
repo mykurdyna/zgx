@@ -138,8 +138,9 @@ fn resizing_a_decorated_node_replaces_its_raster_instead_of_accumulating() {
     let d = scene.flush().damage;
     gpu.render(&scene, &d).unwrap();
     let one = gpu.debug_cache_stats().image_bytes;
-    // A live window resize: one new size (and raster) per frame, no structural change.
-    for step in 0..400 {
+    // A live window resize: one new size (and raster) per frame, no structural
+    // change; every size once, then the first again.
+    for step in 0..101 {
         scene.set_style(
             panel,
             Style {
@@ -457,5 +458,233 @@ fn an_outline_restyled_alone_repaints() {
             gpu.readback().unwrap() == whole.readback().unwrap(),
             "{style:?}: drawn otherwise than whole"
         );
+    }
+}
+
+/// An outer box shadow paints only outside its box, as CSS's do: a
+/// translucent box shows what is under it, not its own shadow, and the clip
+/// is the rounded box, so its shadow still shows past a rounded corner. A
+/// spread that takes the shadow's corners off wholly keeps the box's own
+/// (here 4, not the spread's 6).
+#[test]
+fn an_outer_shadow_paints_only_outside_its_box() {
+    let (w, h) = (240usize, 140usize);
+    let mut scene = Scene::new(w as f32, h as f32);
+    scene.set_kind(
+        scene.root(),
+        NodeKind::Panel {
+            layout: Layout::Overlay,
+            quad: QuadStyle {
+                fill: Color(255, 255, 255, 255),
+                ..Default::default()
+            },
+        },
+    );
+    let boxes = [
+        // Translucent, rounded 20, the shadow all round it.
+        (
+            Rect::new(20., 30., 80., 70.),
+            Color(0, 0, 255, 64),
+            20.,
+            0.,
+            0.,
+        ),
+        // Clear, rounded 4, the shadow shrunk by 6 and moved down 8.
+        (
+            Rect::new(140., 30., 80., 70.),
+            Color(0, 0, 0, 0),
+            4.,
+            -6.,
+            8.,
+        ),
+    ];
+    for (rect, fill, radius, spread, down) in boxes {
+        let node = scene.append(
+            scene.root(),
+            NodeKind::Panel {
+                layout: Layout::Overlay,
+                quad: QuadStyle {
+                    fill,
+                    radius,
+                    shadow: Some(BoxShadow {
+                        color: Color(0, 0, 0, 255),
+                        offset: Transform { x: 0., y: down },
+                        blur_radius: 6.,
+                        spread,
+                    }),
+                    ..Default::default()
+                },
+            },
+            Style {
+                width: Some(rect.width),
+                height: Some(rect.height),
+                ..Default::default()
+            },
+        );
+        scene.set_transform(
+            node,
+            Transform {
+                x: rect.x,
+                y: rect.y,
+            },
+        );
+    }
+    let mut gpu = GpuRenderer::new(w as u32, h as u32).unwrap();
+    let report = scene.flush();
+    gpu.render(&scene, &report.damage).unwrap();
+    let data = gpu.readback().unwrap();
+    let at = |x: usize, y: usize| {
+        let i = (y * w + x) * 4;
+        [data[i], data[i + 1], data[i + 2]]
+    };
+    // Inside the translucent box: white under its fill, no shadow.
+    for (x, y) in [(60, 65), (22, 65), (60, 97)] {
+        assert_eq!(at(x, y), [191, 191, 255], "translucent box at ({x}, {y})");
+    }
+    // Inside the clear box, even where its moved shadow is darkest.
+    for (x, y) in [(180, 65), (180, 98), (141, 98)] {
+        let [r, ..] = at(x, y);
+        assert!(r >= 252, "clear box at ({x}, {y}): {r}");
+    }
+    // Past the rounded corners, inside the boxes' bounding rectangles (the
+    // clear box's 4, where 6 would have hidden (141, 98) and 0 would hide
+    // (140, 99)): the shadow shows; and below the clear box, moved there.
+    for (x, y) in [(21, 31), (98, 98), (140, 99), (180, 104)] {
+        let [r, ..] = at(x, y);
+        assert!(r < 230, "shadow at ({x}, {y}): {r}");
+    }
+}
+
+/// A big box's shadow is its rounded box blurred, as Chrome's is: around
+/// each corner (one radius for all four, and four of their own) it's read
+/// from a corner tile and drawn within a level of what
+/// `decoration::shadow_tiled` reads there, at 1x and 2x; past the corners,
+/// each side's blurred edge. The box's distance alone (main's erfc) put
+/// several levels more shadow round a corner. A box too small for its
+/// corners' tile (a circle with a wide blur, as `chrome_parity`'s
+/// `shadows_large`, and a small box with corners of its own) is its sides
+/// blurred less its corners' notches, read from their tiles: the distance
+/// there drew up to 9 levels too dark beside the circle.
+#[test]
+fn a_big_box_shadow_is_its_rounded_box_blurred() {
+    use zgx_gpu::decoration::{shadow_tile, shadow_tile_side, shadow_tile_small, shadow_tiled};
+    let (w, h) = (260usize, 190usize);
+    let big = Rect::new(50., 40., 160., 110.);
+    for (core, sigma, corners) in [
+        (big, 8., [16.; 4]),
+        (big, 8., [24., 4., 16., 0.]),
+        (Rect::new(89., 54., 82., 82.), 20., [41.; 4]),
+        (Rect::new(100., 75., 60., 40.), 12., [4., 20., 0., 8.]),
+    ] {
+        for scale in [1usize, 2] {
+            let mut scene = Scene::new(w as f32, h as f32);
+            scene.set_kind(
+                scene.root(),
+                NodeKind::Panel {
+                    layout: Layout::Overlay,
+                    quad: QuadStyle {
+                        fill: Color(255, 255, 255, 255),
+                        ..Default::default()
+                    },
+                },
+            );
+            let node = scene.append(
+                scene.root(),
+                NodeKind::Panel {
+                    layout: Layout::Overlay,
+                    quad: QuadStyle {
+                        fill: Color(255, 255, 255, 255),
+                        shadow: Some(BoxShadow {
+                            color: Color(0, 0, 0, 255),
+                            offset: Transform { x: 0., y: 0. },
+                            blur_radius: sigma,
+                            spread: 0.,
+                        }),
+                        decoration: Some(Arc::new(Decoration {
+                            corners: Some(Corners {
+                                top_left: corners[0],
+                                top_right: corners[1],
+                                bottom_right: corners[2],
+                                bottom_left: corners[3],
+                            }),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                },
+                Style {
+                    width: Some(core.width),
+                    height: Some(core.height),
+                    ..Default::default()
+                },
+            );
+            scene.set_transform(
+                node,
+                Transform {
+                    x: core.x,
+                    y: core.y,
+                },
+            );
+            let mut gpu = GpuRenderer::new((w * scale) as u32, (h * scale) as u32).unwrap();
+            gpu.set_scale_factor(scale as f32);
+            let report = scene.flush();
+            gpu.render(&scene, &report.damage).unwrap();
+            let data = gpu.readback().unwrap();
+            let side = shadow_tile_side(corners, sigma, core.width, core.height).expect("a tile");
+            let small = shadow_tile_small(corners, sigma, core.width, core.height);
+            assert_eq!(small, core != big);
+            let tile = shadow_tile(corners, sigma, side, small);
+            let mut worst_erfc = 0f32;
+            // Device pixels round each corner and along each side, outside
+            // the box.
+            let (x0, y0) = (core.x as usize * scale, core.y as usize * scale);
+            let (x1, y1) = (
+                x0 + core.width as usize * scale,
+                y0 + core.height as usize * scale,
+            );
+            let reach = 30 * scale;
+            for step in 0..=20 {
+                let t = step * reach / 20;
+                for (x, y) in [
+                    (x0 - 1 - t / 2, y0 - 1 - t),
+                    (x0 + t, y0 - 2),
+                    (x1 + t / 3, y0 - 1 - t / 2),
+                    (x1 + 1, y0 + t),
+                    (x1 + t / 2, y1 + t / 3),
+                    (x0 - 2 - t / 4, y1 + 1 + t / 2),
+                    ((x0 + x1) / 2, y1 + t),
+                    (x0 - 1 - t, (y0 + y1) / 2),
+                ] {
+                    let i = (y * w * scale + x) * 4;
+                    let got = data[i];
+                    let at = (
+                        (x as f32 + 0.5) / scale as f32,
+                        (y as f32 + 0.5) / scale as f32,
+                    );
+                    let cover = shadow_tiled(&tile, side, at, core, corners, sigma);
+                    let want = 255. * (1. - cover);
+                    assert!(
+                        (f32::from(got) - want).abs() <= 1.5,
+                        "{corners:?} at {scale}x, ({x}, {y}): {got} for {want}"
+                    );
+                    // The distance alone's cover, as main had it.
+                    let middle = (core.x + core.width * 0.5, core.y + core.height * 0.5);
+                    let corner = corners[match (at.0 > middle.0, at.1 > middle.1) {
+                        (false, false) => 0,
+                        (true, false) => 1,
+                        (true, true) => 2,
+                        (false, true) => 3,
+                    }];
+                    let q = (
+                        (at.0 - middle.0).abs() - (core.width * 0.5 - corner),
+                        (at.1 - middle.1).abs() - (core.height * 0.5 - corner),
+                    );
+                    let d = q.0.max(0.).hypot(q.1.max(0.)) + q.0.max(q.1).min(0.) - corner;
+                    let erfc = 255. * (1. - zgx_gpu::decoration::shadow_coverage(d, sigma));
+                    worst_erfc = worst_erfc.max((erfc - want).abs());
+                }
+            }
+            assert!(worst_erfc > 4., "{corners:?}: erfc within {worst_erfc}");
+        }
     }
 }

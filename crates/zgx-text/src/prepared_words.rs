@@ -860,6 +860,7 @@ impl Words {
                     line_height_opt: None,
                     glyphs: Vec::new(),
                     decorations: Vec::new(),
+                    css_box: false,
                 });
             }
             let line = &mut lines[made];
@@ -920,6 +921,7 @@ impl Words {
                     line_height_opt: None,
                     glyphs: Vec::new(),
                     decorations: Vec::new(),
+                    css_box: false,
                 });
             }
             let line = &mut lines[0];
