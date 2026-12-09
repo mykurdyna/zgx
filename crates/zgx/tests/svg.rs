@@ -139,3 +139,34 @@ fn an_icon_resized_draws_at_its_new_size() {
         report.damage
     );
 }
+
+#[test]
+fn an_icon_restyled_beside_a_box_with_corners_of_its_own_still_fills_its_box() {
+    let mut ui = Ui::new(300., 200.);
+    let lit = ui.signal(false);
+    let read = lit.clone();
+    let view = ui.mount(
+        row()
+            .child(div().size(20., 20.).bg(rgb(0xff0000)).rounded_corners(zgx::decoration::Corners {
+                top_left: 6.,
+                top_right: 0.,
+                bottom_right: 6.,
+                bottom_left: 0.,
+            }))
+            .child(
+                svg("Icon", wide_artwork())
+                    .id("icon")
+                    .size(18., 18.)
+                    .reactive_style(move || match read.get() {
+                        true => zgx::style::Styles::new().bg(rgb(0x00ff00)),
+                        false => zgx::style::Styles::new(),
+                    }),
+            ),
+    );
+    ui.prepare_frame();
+    lit.set(true);
+    ui.prepare_frame();
+    let icon = view.find("icon").unwrap();
+    let (artwork, content) = artwork_and_content_box(&ui, icon);
+    assert_eq!(artwork, content);
+}

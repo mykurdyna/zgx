@@ -9545,8 +9545,18 @@ impl Scene {
                 || cold.languages.contains_key(&id)
                 || cold.drop_shadows.contains_key(&id)
                 || cold.authored_borders.contains_key(&id)
-        }) || self.has_own_text_shadows(id);
+        }) || self.has_own_text_shadows(id)
+            || self.holds_drawing(id);
         self.set_special(id, COLD, cold);
+    }
+    /// Whether replaced box `id` holds its own drawing (`set_drawing`), which
+    /// `measure_drawn_box` gives its room from the `COLD` bit's path.
+    fn holds_drawing(&self, id: NodeId) -> bool {
+        self.tree_node(id).boxed & REPLACED != 0
+            && self
+                .children_raw(self.tree_node(id))
+                .iter()
+                .any(|child| self.tree_node(*child).boxed & DRAWING != 0)
     }
     /// Paint and hit `id` by `z` among its siblings, higher over lower, equal
     /// in document order (0: as written). Only among its siblings: it doesn't
