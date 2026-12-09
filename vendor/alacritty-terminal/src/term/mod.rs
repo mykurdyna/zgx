@@ -830,6 +830,33 @@ impl<T> Term<T> {
         &mut self.grid
     }
 
+    /// zgx: the grid not shown (the primary screen's while the alternate
+    /// screen is up), for redrawing a terminal elsewhere.
+    pub fn inactive_grid(&self) -> &Grid<Cell> {
+        &self.inactive_grid
+    }
+
+    /// zgx: the scroll region, top to bottom of the screen.
+    pub fn scroll_region(&self) -> &Range<Line> {
+        &self.scroll_region
+    }
+
+    /// zgx: the cursor style a program set, if one did.
+    pub fn program_cursor_style(&self) -> Option<CursorStyle> {
+        self.cursor_style
+    }
+
+    /// zgx: the kitty keyboard modes pushed on the shown screen, then on the
+    /// other, bottom first.
+    pub fn keyboard_mode_stacks(&self) -> (&[KeyboardModes], &[KeyboardModes]) {
+        (&self.keyboard_mode_stack, &self.inactive_keyboard_mode_stack)
+    }
+
+    /// zgx: which character set is in use (G0 to G3).
+    pub fn active_charset(&self) -> CharsetIndex {
+        self.active_charset
+    }
+
     /// The pictures placed on the active screen, in the order placed.
     #[inline]
     pub fn placements(&self) -> &[Placement] {

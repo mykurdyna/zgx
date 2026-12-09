@@ -1815,6 +1815,44 @@ pub fn replay_terminal_with_scrollback(
     Replay(shared)
 }
 
+/// A terminal drawing a shell another process runs ([`remote_terminal`]).
+pub struct Remote(Rc<Engine>);
+impl Remote {
+    /// Parse `bytes` as the shell's output: first the host's redraw
+    /// (`Session::screen_then`), then what it writes. The view reads them
+    /// when it is woken, as it reads a local shell's.
+    pub fn feed(&self, bytes: &[u8]) {
+        self.0.with_session(|session| session.feed(bytes));
+    }
+    /// The shell ended with `code`.
+    pub fn exited(&self, code: i32) {
+        self.0.with_session(|session| session.set_exited(code));
+    }
+}
+
+/// Give `term` a session drawing a shell another process runs
+/// (`Session::remote`): what is typed and the grid's size go to `shell`, and
+/// [`Remote::feed`] gives its output. Call it before `term`'s view mounts;
+/// [`terminal_view`] then draws it as any, and wakes on what is fed.
+pub fn remote_terminal(
+    term: &Terminal,
+    runtime: Runtime,
+    shell: Arc<dyn crate::RemoteShell>,
+    pid: u32,
+) -> std::io::Result<Remote> {
+    let executor = Rc::new(RefCell::new(zgx::task::LocalExecutor::new()));
+    let engine = EngineTerminal::start(
+        term,
+        runtime,
+        TaskRunner::from_executor(executor),
+        None,
+        move |options, wake| Session::remote(options, GridSize::new(80, 24), wake, shell, pid),
+    )?;
+    let shared = engine.0.clone();
+    term.attach(Rc::new(engine));
+    Ok(Remote(shared))
+}
+
 /// `term` drawn by zgx (its session started on first showing): lay it out
 /// like any node (give it a size or let it grow, round and clip it). Its
 /// default background is transparent: the node's own shows through.

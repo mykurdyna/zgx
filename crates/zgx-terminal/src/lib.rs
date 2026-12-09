@@ -27,6 +27,7 @@ mod paint;
 mod palette;
 mod process;
 mod search;
+mod screen;
 mod session;
 mod sixel;
 mod view;
@@ -35,11 +36,13 @@ pub use alacritty_terminal;
 pub use front::Foreground;
 pub use palette::{Palette, dim};
 pub use process::process_name;
+pub use screen::screen_bytes;
 pub use session::{
-    ClipboardRequest, GridSize, Listener, Session, SessionEvent, SessionOptions, Term,
+    ClipboardRequest, GridSize, Listener, Output, RemoteShell, Session, SessionEvent,
+    SessionOptions, Term,
 };
 pub use view::{
-    EngineTerminal, Replay, is_engine_drawn, reads, replay_terminal,
+    EngineTerminal, Remote, Replay, is_engine_drawn, reads, remote_terminal, replay_terminal,
     replay_terminal_with_scrollback, terminal_view,
 };
 

@@ -185,6 +185,25 @@ struct Shared {
     pictures: bool,
     tx: Sender<Msg>,
     poller: Arc<Poller>,
+    /// Given each piece of the program's output as it is parsed, under the
+    /// screen's lock (`Session::spawn_with_output`).
+    output: Option<Output>,
+    /// The output given to `output` that a synchronized update (DEC 2026)
+    /// still holds back from the screen: what a redraw adds after it.
+    held: Mutex<Vec<u8>>,
+    /// Keys and sizes go to another process's shell (`Session::remote`),
+    /// whose own screen answers what its program asks.
+    remote: bool,
+}
+/// What `Session::spawn_with_output` is given.
+pub type Output = Box<dyn Fn(&[u8]) + Send + Sync>;
+/// Where a remote session's typing and size go (`Session::remote`): the
+/// shell another process runs.
+pub trait RemoteShell: Send + Sync + 'static {
+    /// Bytes typed (keys, pastes, mouse reports), to write to the shell.
+    fn input(&self, bytes: &[u8]);
+    /// The grid's new size, for the shell's pseudoterminal.
+    fn resize(&self, size: GridSize);
 }
 impl Shared {
     /// Something changed: wake the app, unless it is already woken.
@@ -203,7 +222,25 @@ impl Shared {
         }
     }
     fn asked(&self, answer: Answer) {
-        self.answers.lock().unwrap().push(answer);
+        if !self.remote {
+            self.answers.lock().unwrap().push(answer);
+        }
+    }
+    /// `bytes` were parsed (or held by a synchronized update, `held` of
+    /// them now are): give them to `output`, keeping what is held.
+    fn parsed(&self, bytes: &[u8], held: usize) {
+        let Some(output) = &self.output else {
+            return;
+        };
+        output(bytes);
+        let mut kept = self.held.lock().unwrap();
+        if held == 0 {
+            kept.clear();
+            return;
+        }
+        kept.extend_from_slice(bytes);
+        let excess = kept.len().saturating_sub(held);
+        kept.drain(..excess);
     }
     /// Answer what the parse was asked, in the order it was asked, in one
     /// write: a colour a program set, else the app's. Programs ask several
@@ -308,6 +345,26 @@ impl Session {
         size: GridSize,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        Self::start(options, size, Box::new(wake), None)
+    }
+    /// As `spawn`, giving `output` each piece of the program's output as the
+    /// screen takes it, while the screen is locked: with `screen_then`, a
+    /// host relaying a shell redraws it for a window and then streams what
+    /// follows, with nothing missed or twice.
+    pub fn spawn_with_output(
+        options: &SessionOptions,
+        size: GridSize,
+        wake: impl Fn() + Send + Sync + 'static,
+        output: Output,
+    ) -> io::Result<Self> {
+        Self::start(options, size, Box::new(wake), Some(output))
+    }
+    fn start(
+        options: &SessionOptions,
+        size: GridSize,
+        wake: Box<dyn Fn() + Send + Sync>,
+        output: Option<Output>,
+    ) -> io::Result<Self> {
         let mut env: std::collections::HashMap<String, String> = [
             ("TERM", "xterm-256color"),
             ("COLORTERM", "truecolor"),
@@ -351,6 +408,9 @@ impl Session {
             pictures,
             tx,
             poller: poller.clone(),
+            output,
+            held: Mutex::new(Vec::new()),
+            remote: false,
         });
         let term = Arc::new(FairMutex::new(Term::new(
             config(options, pictures),
@@ -393,7 +453,54 @@ impl Session {
         size: GridSize,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        Self::replay_with(options, size, wake, true).0
+        Self::replay_with(options, size, wake, true, false).0
+    }
+    /// A session drawing a shell another process runs (a session host's):
+    /// its output is given by `feed` (first `screen_then`'s redraw, then
+    /// what the shell writes), what is typed and the grid's size go to
+    /// `shell`, and that shell's screen answers its program's questions, so
+    /// this one answers none. `pid` is the shell's process on this machine,
+    /// for what runs in front of it (0 if it runs on another).
+    pub fn remote(
+        options: &SessionOptions,
+        size: GridSize,
+        wake: impl Fn() + Send + Sync + 'static,
+        shell: Arc<dyn RemoteShell>,
+        pid: u32,
+    ) -> io::Result<Self> {
+        let (mut session, rx) = Self::replay_with(options, size, wake, true, true);
+        session.pid = pid;
+        std::thread::Builder::new()
+            .name("zgx remote terminal".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        Msg::Input(bytes) => shell.input(&bytes),
+                        Msg::Resize(size) => shell.resize(size),
+                        Msg::Shutdown => break,
+                    }
+                }
+            })?;
+        Ok(session)
+    }
+    /// A remote session's shell ended with `code` (`remote`).
+    pub fn set_exited(&self, code: i32) {
+        let mut exited = self.exited.lock().unwrap();
+        if exited.is_none() {
+            *exited = Some(code);
+            drop(exited);
+            self.shared.push(SessionEvent::Exited(code));
+        }
+    }
+    /// The bytes that draw this session's state again in a fresh one of the
+    /// same size and scrollback (`crate::screen`), given to `then` while the
+    /// screen is locked: output parsed after it reaches `spawn_with_output`'s
+    /// `output` only once `then` returns.
+    pub fn screen_then<R>(&self, then: impl FnOnce(Vec<u8>) -> R) -> R {
+        let term = self.term.lock();
+        let mut bytes = crate::screen::screen_bytes(&term);
+        bytes.extend_from_slice(&self.shared.held.lock().unwrap());
+        then(bytes)
     }
     /// As `replay`, showing pictures or not, with what it writes back.
     fn replay_with(
@@ -401,6 +508,7 @@ impl Session {
         size: GridSize,
         wake: impl Fn() + Send + Sync + 'static,
         pictures: bool,
+        remote: bool,
     ) -> (Self, Receiver<Msg>) {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared {
@@ -414,6 +522,9 @@ impl Session {
             pictures,
             tx,
             poller: Arc::new(Poller::new().expect("a poller")),
+            output: None,
+            held: Mutex::new(Vec::new()),
+            remote,
         });
         let term = Term::new(config(options, pictures), &size, Listener(shared.clone()));
         let session = Self {
@@ -510,7 +621,10 @@ impl Session {
     /// group on Unix, the shell's newest descendant on Windows; the shell
     /// itself when nothing else runs (0 if unknown).
     pub fn foreground_pid(&self) -> u32 {
-        if self.exited().is_some() || self.replay.is_some() {
+        if self.exited().is_some() || (self.replay.is_some() && !self.shared.remote) {
+            return 0;
+        }
+        if self.shared.remote && self.pid == 0 {
             return 0;
         }
         #[cfg(unix)]
@@ -775,7 +889,10 @@ impl Io {
             }
             // A synchronized update (DEC 2026) that never ended: show it.
             if events.is_empty() && sync_until.is_some_and(|until| until <= Instant::now()) {
-                parse.parser.stop_sync(&mut *self.term.lock());
+                let mut term = self.term.lock();
+                parse.parser.stop_sync(&mut *term);
+                self.shared.held.lock().unwrap().clear();
+                drop(term);
                 self.shared.mark();
             }
             loop {
@@ -911,6 +1028,7 @@ impl Io {
             let bytes = &buffer[..read];
             let term = term.get_or_insert_with(|| self.term.lock_unfair());
             parse.feed(&self.shared, term, bytes);
+            self.shared.parsed(bytes, parse.parser.sync_bytes_count());
             processed += read;
             if processed >= MAX_LOCKED_READ {
                 break;
@@ -992,6 +1110,52 @@ mod real_programs_tests;
 mod tests {
     use super::*;
 
+    /// What a remote session sends its shell.
+    #[derive(Default)]
+    struct Recorded {
+        sent: Mutex<Vec<String>>,
+    }
+    impl RemoteShell for Recorded {
+        fn input(&self, bytes: &[u8]) {
+            self.sent.lock().unwrap().push(format!("input {}", String::from_utf8_lossy(bytes)));
+        }
+        fn resize(&self, size: GridSize) {
+            self.sent.lock().unwrap().push(format!("resize {}x{}", size.columns, size.rows));
+        }
+    }
+
+    /// Typing and resizing reach the shell that runs elsewhere, in order;
+    /// its program's questions are left to that shell's screen, which
+    /// answers them; its end is told, once.
+    #[test]
+    fn a_remote_session_sends_its_shell_what_is_typed_and_answers_nothing() {
+        let shell = Arc::new(Recorded::default());
+        let session = Session::remote(
+            &SessionOptions::default(),
+            GridSize::new(20, 5),
+            || {},
+            shell.clone(),
+            0,
+        )
+        .unwrap();
+        session.feed(b"hi\x1b[c\x1b[6n\x1b[>q");
+        session.write(&b"ls\r"[..]);
+        session.resize(GridSize::new(30, 6));
+        session.write(&b"x"[..]);
+        let expected = ["input ls\r", "resize 30x6", "input x"];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while shell.sent.lock().unwrap().len() < expected.len() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(*shell.sent.lock().unwrap(), expected);
+        assert_eq!(session.foreground_pid(), 0);
+        session.set_exited(3);
+        session.set_exited(4);
+        assert_eq!(session.exited(), Some(3));
+        let exits = session.take_events().into_iter().filter(|event| matches!(event, SessionEvent::Exited(_))).count();
+        assert_eq!(exits, 1);
+    }
+
     /// A keystroke's echo (one read, then nothing to read) never waits,
     /// however often it comes.
     #[cfg(target_os = "macos")]
@@ -1053,7 +1217,7 @@ mod tests {
     /// What a session writes back to its program for `output`.
     fn answers(pictures: bool, output: &[u8]) -> (Vec<String>, Session) {
         let size = GridSize::new(40, 10);
-        let (session, rx) = Session::replay_with(&SessionOptions::default(), size, || {}, pictures);
+        let (session, rx) = Session::replay_with(&SessionOptions::default(), size, || {}, pictures, false);
         session.feed(output);
         let written = rx
             .try_iter()
@@ -1117,7 +1281,7 @@ mod tests {
         };
         assert_eq!(reference.1, 2);
         for cut in 0..output.len() {
-            let (session, _) = Session::replay_with(&SessionOptions::default(), size, || {}, true);
+            let (session, _) = Session::replay_with(&SessionOptions::default(), size, || {}, true, false);
             session.feed(&output[..cut]);
             session.feed(&output[cut..]);
             let term = session.term();

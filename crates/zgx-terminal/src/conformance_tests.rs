@@ -16,7 +16,7 @@ use zgx::input::{Modifiers, PointerButton};
 /// A replay session 40 by 10, and what it writes back to its program.
 fn session() -> (Session, std::sync::mpsc::Receiver<Msg>) {
     let size = crate::GridSize::new(40, 10);
-    Session::replay_with(&SessionOptions::default(), size, || {}, true)
+    Session::replay_with(&SessionOptions::default(), size, || {}, true, false)
 }
 
 /// What the session wrote back since the last call, joined.
@@ -173,7 +173,7 @@ fn the_terminal_names_itself() {
         ],
         ..SessionOptions::default()
     };
-    let (session, rx) = Session::replay_with(&options, crate::GridSize::new(40, 10), || {}, true);
+    let (session, rx) = Session::replay_with(&options, crate::GridSize::new(40, 10), || {}, true, false);
     session.feed(b"\x1b[>q");
     assert_eq!(written(&rx), "\x1bP>|app(2.1)\x1b\\", "the app's own");
 }
