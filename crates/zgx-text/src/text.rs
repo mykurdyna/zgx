@@ -2395,6 +2395,12 @@ impl Rows {
         Self { rows, starts, kept }
     }
 }
+/// How much wider than its width a line may be and still fit
+/// (`truncated`): a box sized to its text gets that width back through
+/// layout's arithmetic (an offset added and taken away again), a few ulps
+/// narrower, and a line that fits must not end in an ellipsis for it. A
+/// 64th of a point, Chromium's `LayoutUnit`, which nothing draws.
+const LAYOUT_SLACK: f32 = 1. / 64.;
 /// `rich` cut to `limit` lines at `width` with an ellipsis, from its
 /// layout uncut there (`rows`); None where it fits uncut.
 pub(crate) fn truncated(
@@ -2408,8 +2414,8 @@ pub(crate) fn truncated(
     let options = rich.options();
     let single = single_line(rich);
     let (starts, kept, rows) = (&rows.starts, &rows.kept, &rows.rows);
-    let overflow =
-        rows.len() > limit || width.is_some_and(|w| rows.iter().take(limit).any(|r| r.3 > w));
+    let overflow = rows.len() > limit
+        || width.is_some_and(|w| rows.iter().take(limit).any(|r| r.3 > w + LAYOUT_SLACK));
     if !overflow {
         return None;
     }
@@ -2984,6 +2990,58 @@ mod rich_tests {
             shown.starts_with("The Hay Wain - W") && shown.ends_with('…'),
             "{shown}"
         );
+    }
+
+    /// A one-line ellipsis text in a box sized to it shows whole, though
+    /// its width comes back from layout a few ulps under what it measured
+    /// (a 4-letter title drew as "te…" in a pill 28.229996 wide, its line
+    /// 28.23).
+    #[test]
+    fn one_line_ellipsis_text_at_its_measured_width_from_layout_shows_whole() {
+        use zgx::text_layout::{FontStyle, TextOptions, TextOverflow};
+        let mut fonts = FontSystem::new();
+        let options = TextOptions {
+            overflow: TextOverflow::Ellipsis,
+            line_clamp: None,
+        };
+        let mut narrowed = 0;
+        for text in ["test", "New bot", "a", "Grace Hopper", "Claude Code"] {
+            for (size, weight) in [(13., 400), (15., 500), (17.5, 600)] {
+                let rich = RichText::new(
+                    text,
+                    vec![TextRun {
+                        range: 0..text.len(),
+                        font: FontStyle {
+                            weight,
+                            ..Default::default()
+                        },
+                        font_size: size,
+                        ..Default::default()
+                    }],
+                )
+                .unwrap()
+                .with_options(options);
+                let measured = ShapedText::with_runs(&mut fonts, &rich, None).size().0;
+                for left in 0..400 {
+                    let left = left as f32 * 0.37 + 0.01;
+                    let width = (left + measured) - left;
+                    if width >= measured {
+                        continue;
+                    }
+                    narrowed += 1;
+                    let shown: String = rich_buffer(&mut fonts, &rich, Some(width), None)
+                        .lines
+                        .iter()
+                        .map(|line| line.text().to_owned())
+                        .collect();
+                    assert_eq!(
+                        shown, text,
+                        "{text:?} at {size}, {width} wide of {measured}"
+                    );
+                }
+            }
+        }
+        assert!(narrowed > 0, "layout's arithmetic never narrowed a width");
     }
 
     #[test]
