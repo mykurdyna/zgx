@@ -8579,7 +8579,8 @@ fn open_element(
             defaults.merge(&view.styles);
             view.styles = defaults;
             // 320 by 240 unless something sizes it: a parent stretching it
-            // across, `grow`, or its own `w`/`h` (which then hold).
+            // across, `grow`, or its own `w`/`h` (which then hold), or
+            // `h_auto` (what it holds, within its `min_h` and `max_h`).
             let root = ui.container(parent, Layout::Overlay, scroll_default_size(horizontal));
             let mut semantics = SemanticNode::new(Role::ScrollView, "");
             semantics.scroll_axis = Some(if horizontal {
@@ -10103,23 +10104,27 @@ fn mount_scroll(
             offset.set(position);
         }
         let mut scene = scene.borrow_mut();
-        // Scrolling across with no height of its own, it is as tall as what
-        // it holds (its measured height would be its content's, circularly:
-        // 0), or as a parent stretching it makes it: the viewport and the
-        // content take all of a definite height, none of an indefinite one.
-        let fitted = horizontal && {
+        // With no height of its own (scrolling across, or `h_auto`), it is
+        // as tall as what it holds (its measured height would be its
+        // content's, circularly: 0), or as a parent stretching it makes it.
+        // Scrolling across, the viewport and the content take all of a
+        // definite height, none of an indefinite one; scrolling down, the
+        // viewport is as tall as the content, and the view's own `max_h`
+        // cuts it, as CSS's `overflow: auto` box with only a `max-height`.
+        let fitted = {
             let style = scene.style(root);
             style.height.is_none() && style.height_percent.is_none()
         };
         // (Fitted, it's as tall as what it holds: in its flow. As wide as a
         // scroll view that knows its width, with no word from here as that
         // changes; else what it holds is what sizes that.)
-        let follows = fitted && scene.knows_its_size(root, (true, false), &sized_by_content);
+        let follows =
+            horizontal && fitted && scene.knows_its_size(root, (true, false), &sized_by_content);
         let style = Style {
             width: (!follows).then_some(width),
             width_percent: follows.then_some(1.),
             height: (!fitted).then_some(height),
-            height_percent: fitted.then_some(1.),
+            height_percent: (horizontal && fitted).then_some(1.),
             clip: true,
             absolute: !fitted,
             ..Default::default()
@@ -10131,7 +10136,7 @@ fn mount_scroll(
         let mut content_style = scene.style(content);
         content_style.width = (!horizontal).then_some(width);
         content_style.height = (horizontal && !fitted).then_some(height);
-        content_style.height_percent = fitted.then_some(1.);
+        content_style.height_percent = (horizontal && fitted).then_some(1.);
         content_style.flex_shrink = 0.;
         scene.set_style(content, content_style);
         let rtl = rtl_of(&scene);

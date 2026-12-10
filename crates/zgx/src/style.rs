@@ -2093,7 +2093,6 @@ pub trait Styled: Sized {
     }
     /// The width the layout gives it from what it holds (CSS `auto`), over a
     /// default or an earlier width.
-    #[doc(hidden)]
     fn w_auto(mut self) -> Self {
         self.styles_mut().fields_mut(bit::WIDTH).width = Opt32::none();
         self.styles_mut()
@@ -2101,8 +2100,10 @@ pub trait Styled: Sized {
             .width_percent = Opt32::none();
         self
     }
-    /// The height the layout gives it from what it holds (CSS `auto`).
-    #[doc(hidden)]
+    /// The height the layout gives it from what it holds (CSS `auto`), over a
+    /// default or an earlier height: a scroll view's 240 gives way to what it
+    /// holds, within its `min_h` and `max_h`, as CSS's `overflow: auto` box
+    /// with only a `max-height` does.
     fn h_auto(mut self) -> Self {
         self.styles_mut().fields_mut(bit::HEIGHT).height = Opt32::none();
         self.styles_mut()

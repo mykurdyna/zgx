@@ -734,17 +734,29 @@ fn set_sizes(styles: &mut Styles, sizes: Sizes) {
 }
 /// `style` with `next`'s box fields, as `apply_resolved` sets them.
 fn patch_sizes(style: &mut crate::scene::Style, next: &Styles) {
-    if next.width.is_some() || next.width_percent.is_some() {
+    if sets_width(next) {
         style.width = next.width.get();
         style.width_percent = next.width_percent.get();
     }
-    if next.height.is_some() || next.height_percent.is_some() {
+    if sets_height(next) {
         style.height = next.height.get();
         style.height_percent = next.height_percent.get();
     }
     if let Some(margin) = next.margin {
         style.margin = margin;
     }
+}
+/// Whether `styles` sets a width, `auto` (`w_auto`) included: it replaces
+/// the one under it, a scroll view's default too.
+fn sets_width(styles: &Styles) -> bool {
+    use crate::style::bit;
+    styles.set_bits() & (bit::WIDTH | bit::WIDTH_PERCENT) != 0
+}
+/// Whether `styles` sets a height, `auto` (`h_auto`) included, as
+/// `sets_width`.
+fn sets_height(styles: &Styles) -> bool {
+    use crate::style::bit;
+    styles.set_bits() & (bit::HEIGHT | bit::HEIGHT_PERCENT) != 0
 }
 /// A computed style (`View::reactive_style`), written into its caller's
 /// slot: returned, the 440-byte style was copied once made, a tenth of
@@ -1181,12 +1193,12 @@ pub(crate) fn mount_style_with_intrinsic(
                     // As `Styles::merge` lays them over the base.
                     use crate::style::bit;
                     let next = &mut applied.0;
-                    if now.width.is_some() || now.width_percent.is_some() {
+                    if sets_width(now) {
                         let fields = next.fields_mut(bit::WIDTH | bit::WIDTH_PERCENT);
                         fields.width = now.width;
                         fields.width_percent = now.width_percent;
                     }
-                    if now.height.is_some() || now.height_percent.is_some() {
+                    if sets_height(now) {
                         let fields = next.fields_mut(bit::HEIGHT | bit::HEIGHT_PERCENT);
                         fields.height = now.height;
                         fields.height_percent = now.height_percent;
@@ -1752,11 +1764,11 @@ fn apply_resolved(
     let rare = resolved.rare();
     macro_rules! dimension { ($($field:ident),* $(,)?) => { $(if let Some(value) = rare.$field { style.$field = Some(value); })* }; }
     dimension!(min_width, max_width, min_height, max_height);
-    if resolved.width.is_some() || resolved.width_percent.is_some() {
+    if sets_width(resolved) {
         style.width = resolved.width.get();
         style.width_percent = resolved.width_percent.get();
     }
-    if resolved.height.is_some() || resolved.height_percent.is_some() {
+    if sets_height(resolved) {
         style.height = resolved.height.get();
         style.height_percent = resolved.height_percent.get();
     }
@@ -1778,11 +1790,12 @@ fn apply_resolved(
     if style.absolute {
         style.relative = false;
     }
-    // A size set here is a constraint, not the default it replaces.
-    if resolved.width.is_some() || resolved.width_percent.is_some() {
+    // A size set here, `auto` included, is a constraint, not the default it
+    // replaces.
+    if sets_width(resolved) {
         style.intrinsic_width = false;
     }
-    if resolved.height.is_some() || resolved.height_percent.is_some() {
+    if sets_height(resolved) {
         style.intrinsic_height = false;
     }
     if let Some(value) = rare.fade_edges {
