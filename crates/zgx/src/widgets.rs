@@ -43,8 +43,9 @@ struct Owned {
     bindings: Vec<InputBinding>,
     resources: Vec<Box<dyn Any>>,
 }
-/// An editor's box size, style, shaper revision and content insets.
-type EditorGeometry = (Rect, Style, u64, Insets);
+/// An editor's box size, style, shaper revision and content insets, and the
+/// pixel scale its lines were measured at.
+type EditorGeometry = (Rect, Style, u64, Insets, f32);
 /// What an editor is bound to: a string, or a [`TextValue`] (which holds a
 /// long document once, shared with the editor, and which an edit updates
 /// without copying it). Either converts from its signal.
@@ -295,9 +296,36 @@ struct NaturalMetrics {
     early: Cell<bool>,
     queued: Cell<bool>,
     spans: Cell<u64>,
+    /// Its line caches, made the first time it is measured: most editors
+    /// never are, and a line cache's maps are made and dropped with it.
+    caches: std::cell::OnceCell<NaturalCaches>,
+    sample: Cell<Option<EditorTextMetrics>>,
+}
+/// `NaturalMetrics`' line caches: one for its lines wrapped at the width
+/// asked, one for them unwrapped (a query doesn't evict the other's).
+struct NaturalCaches {
     wrapped: Rc<crate::editor_lines::LineCache>,
     unwrapped: Rc<crate::editor_lines::LineCache>,
-    sample: Cell<Option<EditorTextMetrics>>,
+}
+impl NaturalCaches {
+    /// Two line caches styling lines as `lines` (the editor's own) does:
+    /// with its highlighter and its lines' room, given before these were
+    /// made.
+    #[cold]
+    #[inline(never)]
+    fn new(lines: Option<&crate::editor_lines::LineCache>) -> Self {
+        let caches = Self {
+            wrapped: Rc::default(),
+            unwrapped: Rc::default(),
+        };
+        if let Some(lines) = lines {
+            for cache in [&caches.wrapped, &caches.unwrapped] {
+                cache.set_highlighter(lines.highlighter());
+                cache.set_insets(lines.insets());
+            }
+        }
+        caches
+    }
 }
 impl NaturalMetrics {
     fn new(runtime: &Runtime) -> Self {
@@ -309,8 +337,7 @@ impl NaturalMetrics {
             early: Cell::new(false),
             queued: Cell::new(false),
             spans: Cell::new(0),
-            wrapped: Rc::default(),
-            unwrapped: Rc::default(),
+            caches: std::cell::OnceCell::new(),
             sample: Cell::new(None),
         }
     }
@@ -361,8 +388,10 @@ impl NaturalMetrics {
 impl Drop for NaturalMetrics {
     fn drop(&mut self) {
         // Each line cache and its last layout hold each other.
-        self.wrapped.forget_last();
-        self.unwrapped.forget_last();
+        if let Some(caches) = self.caches.get() {
+            caches.wrapped.forget_last();
+            caches.unwrapped.forget_last();
+        }
     }
 }
 /// A mounted text editor (a `text_input` or `text_area`): its editing
@@ -417,6 +446,16 @@ struct ScrollDrawn {
     view: f32,
     content: f32,
 }
+/// An editor's selection as its view styles it (CSS's `::selection` on a
+/// field: `View::selection_color`, `selection_text_color`,
+/// `selection_radius`): its highlight, its glyphs' colour (transparent:
+/// their own) and its corners, each `None` for the theme's.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SelectionLook {
+    pub(crate) background: Option<Color>,
+    pub(crate) text: Option<Color>,
+    pub(crate) radius: Option<f32>,
+}
 /// What an editor shows while it is empty, whether focus selects all, and
 /// the value it is bound to (here, once, for its handle and handlers).
 struct EditorHint {
@@ -426,6 +465,9 @@ struct EditorHint {
     /// The caret's colour and width, if not the text's and the app's
     /// (`EditorHandle::set_caret_style`).
     caret: Cell<(Option<Color>, Option<f32>)>,
+    /// The selection's look where its view sets one, each part in place of
+    /// the theme's (`EditorHandle::set_selection_look`).
+    selection: Cell<SelectionLook>,
     select_on_focus: Cell<bool>,
     /// A text area: once its text holds a line break, it is laid out a line
     /// at a time at any length (`editor_lines`), so an edit shapes the line
@@ -444,6 +486,11 @@ struct EditorHint {
     secure: Cell<bool>,
     /// What kind of text it takes (`View::input_mode`).
     input_mode: Cell<crate::text_edit::InputMode>,
+    /// Whether its spelling is checked (`View::spellcheck`, as last read)
+    /// and whether it is corrected (`View::autocorrect`): an input method is
+    /// told it may check and correct it too (`EditorHandle::spelling_checked`).
+    spellchecked: Cell<bool>,
+    corrected: Cell<bool>,
     /// Misspelled words (`View::spellcheck`), as byte ranges: marked with a
     /// dotted line. Usually none.
     misspelled: RefCell<Vec<std::ops::Range<usize>>>,
@@ -497,10 +544,6 @@ impl Drop for ThemeUnwatch {
 /// Theme colours an editor draws in only for what it may not have: a
 /// default placeholder (`text.tertiary`), line numbers (and
 /// `text.secondary`), a composition's underline and spelling marks.
-/// What a password field shows, and tells assistive technology, for each
-/// of its characters.
-const SECURE_MASK: char = '\u{2022}';
-
 const THEMED_TERTIARY: u8 = 1;
 const THEMED_SECONDARY: u8 = 2;
 const THEMED_ACCENT: u8 = 4;
@@ -807,12 +850,15 @@ impl EditorHint {
             scrolled,
             placeholder: RefCell::default(),
             caret: Cell::default(),
+            selection: Cell::default(),
             select_on_focus: Cell::default(),
             lines,
             contain: Cell::default(),
             no_drop_caret: Cell::default(),
             secure: Cell::default(),
             input_mode: Cell::default(),
+            spellchecked: Cell::default(),
+            corrected: Cell::default(),
             misspelled: RefCell::default(),
             respell: RefCell::default(),
             clause: Cell::default(),
@@ -1451,13 +1497,21 @@ impl EditorHandle {
         // The layouts are made with the scene and model borrowed, and their
         // lines shaped with neither: a script highlighter runs as a line is,
         // and may edit or measure this editor.
+        let caches = (self.natural.caches).get_or_init(|| {
+            NaturalCaches::new(
+                self.hint
+                    .code()
+                    .and_then(|c| c.lines.borrow().clone())
+                    .as_deref(),
+            )
+        });
         let (unwrapped, wrapped) = {
             let scene = self.scene.borrow();
             let e = self.editor.borrow();
             let mut source = e
                 .long_text()
                 .cloned()
-                .unwrap_or_else(|| self.natural.wrapped.text_of(&e.text()));
+                .unwrap_or_else(|| caches.wrapped.text_of(&e.text()));
             if let Some(preedit) = e.preedit() {
                 source.replace_range(e.selection().range(), &preedit.text);
             }
@@ -1467,7 +1521,7 @@ impl EditorHandle {
             // Separate width caches keep a query from evicting viewport shaping.
             // Both use the editor's rich/plain shapers and span highlighter.
             let unwrapped = long_layout(
-                &self.natural.unwrapped,
+                &caches.unwrapped,
                 &scene,
                 || source.clone(),
                 Some(revision),
@@ -1476,7 +1530,7 @@ impl EditorHandle {
                 &font,
             );
             let wrapped = long_layout(
-                &self.natural.wrapped,
+                &caches.wrapped,
                 &scene,
                 || source,
                 Some(revision),
@@ -1488,12 +1542,12 @@ impl EditorHandle {
         };
         let mut unwrapped_width = 0f32;
         for i in 0..unwrapped.line_count() {
-            self.natural.unwrapped.spans(&unwrapped, i);
+            caches.unwrapped.spans(&unwrapped, i);
             unwrapped_width = unwrapped_width.max(unwrapped.line(i).size().0);
         }
         let mut wrapped_height = 0.;
         for i in 0..wrapped.line_count() {
-            self.natural.wrapped.spans(&wrapped, i);
+            caches.wrapped.spans(&wrapped, i);
             wrapped.line(i);
             wrapped_height += wrapped.height(i);
         }
@@ -1582,6 +1636,16 @@ impl EditorHandle {
                 Rect::default()
             }
         })
+    }
+    /// Where the editor shows, in the window's points: its box after any
+    /// transform, unclipped (Windows' `GetScreenExt`, the view an input
+    /// method's text is in). `None` once it is gone from the scene.
+    #[doc(hidden)]
+    pub fn view_area(&self) -> Option<Rect> {
+        let scene = self.scene.borrow();
+        scene
+            .contains(self.node)
+            .then(|| scene.transformed_bounds(self.node))
     }
     /// Where bytes `range` of the text it shows (its committed text with
     /// any composition in place of the selection) are, in the window's
@@ -1695,6 +1759,19 @@ impl EditorHandle {
             recheck();
         }
     }
+    /// Whether its spelling is checked or corrected as it is typed
+    /// (`View::spellcheck`, `View::autocorrect`): what a Wayland input method
+    /// is told (text-input-v3's spellcheck hint, as Chrome's text fields say).
+    #[doc(hidden)]
+    pub fn spelling_checked(&self) -> bool {
+        self.hint.spellchecked.get() || self.hint.corrected.get()
+    }
+    pub(crate) fn set_spellchecked(&self, on: bool) {
+        self.hint.spellchecked.set(on);
+    }
+    pub(crate) fn set_corrected(&self, on: bool) {
+        self.hint.corrected.set(on);
+    }
     pub(crate) fn set_spell_recheck(&self, recheck: Rc<dyn Fn()>) {
         *self.hint.respell.borrow_mut() = Some(recheck);
     }
@@ -1724,7 +1801,11 @@ impl EditorHandle {
     /// that character's place, so carets and selections work), and copying
     /// or cutting it gives nothing.
     pub fn set_secure(&self, secure: bool) {
-        self.hint.secure.set(secure);
+        // Shown again and told again: masked or not, and to assistive
+        // technology as a password field or not.
+        if self.hint.secure.replace(secure) != secure {
+            self.refresh();
+        }
     }
     /// What kind of text it takes, as HTML's `inputmode` says it: a hint
     /// to the platform's input (Windows' touch keyboard and input scope, a
@@ -1971,9 +2052,12 @@ impl EditorHandle {
         if !self.multiline {
             return;
         }
-        self.hint.line_cache().set_highlighter(highlighter.clone());
-        self.natural.wrapped.set_highlighter(highlighter.clone());
-        self.natural.unwrapped.set_highlighter(highlighter);
+        if let Some(caches) = self.natural.caches.get() {
+            caches.wrapped.set_highlighter(highlighter.clone());
+            caches.unwrapped.set_highlighter(highlighter.clone());
+        }
+        // (Caches made later take it from this one: `NaturalCaches::new`.)
+        self.hint.line_cache().set_highlighter(highlighter);
         self.natural.invalidate_spans();
         self.refresh();
     }
@@ -1989,9 +2073,11 @@ impl EditorHandle {
         if insets.is_none() {
             self.release_groups();
         }
-        self.hint.line_cache().set_insets(insets.clone());
-        self.natural.wrapped.set_insets(insets.clone());
-        self.natural.unwrapped.set_insets(insets);
+        if let Some(caches) = self.natural.caches.get() {
+            caches.wrapped.set_insets(insets.clone());
+            caches.unwrapped.set_insets(insets.clone());
+        }
+        self.hint.line_cache().set_insets(insets);
         self.natural.invalidate_spans();
         self.refresh();
     }
@@ -2128,12 +2214,20 @@ impl EditorHandle {
             self.refresh();
         }
     }
+    /// The selection's look, as its view styles it (`SelectionLook`).
+    pub(crate) fn set_selection_look(&self, look: SelectionLook) {
+        if self.hint.selection.replace(look) != look {
+            self.refresh();
+        }
+    }
     /// The theme changed: ask the highlighter for its colours anew, the
     /// lines otherwise as they were (`rehighlight` asks for what they leave
     /// the next too).
     pub(crate) fn recolor(&self) {
-        self.natural.wrapped.recolor();
-        self.natural.unwrapped.recolor();
+        if let Some(caches) = self.natural.caches.get() {
+            caches.wrapped.recolor();
+            caches.unwrapped.recolor();
+        }
         self.natural.invalidate_spans();
         if let Some(lines) = self.hint.code().and_then(|c| c.lines.borrow().clone()) {
             lines.recolor();
@@ -2143,8 +2237,10 @@ impl EditorHandle {
     /// Ask the highlighter for the lines anew (what it gives changed: a
     /// theme's colours).
     pub fn rehighlight(&self) {
-        self.natural.wrapped.rehighlight();
-        self.natural.unwrapped.rehighlight();
+        if let Some(caches) = self.natural.caches.get() {
+            caches.wrapped.rehighlight();
+            caches.unwrapped.rehighlight();
+        }
         self.natural.invalidate_spans();
         if let Some(lines) = self.hint.code().and_then(|c| c.lines.borrow().clone()) {
             lines.rehighlight();
@@ -2463,14 +2559,16 @@ impl EditorHandle {
         let style = scene.style(self.node);
         let shaper = scene.text_shaper_revision();
         let insets = scene.content_insets(self.node);
+        let scale = scene.pixel_scale();
         let changed = self.geometry.borrow().as_ref().is_none_or(
-            |(prev_rect, prev_style, prev_shaper, prev_insets)| {
+            |(prev_rect, prev_style, prev_shaper, prev_insets, prev_scale)| {
                 resized(
                     (prev_rect.width, prev_rect.height),
                     (bounds.width, bounds.height),
                 ) || *prev_style != style
                     || *prev_shaper != shaper
                     || *prev_insets != insets
+                    || *prev_scale != scale
             },
         );
         drop(scene);
@@ -2653,6 +2751,32 @@ impl EditorHandle {
     /// Redo the last step undone, as ⌘⇧Z does; whether there was one.
     pub fn redo(&self) -> bool {
         self.step(TextEditor::redo)
+    }
+    /// Run `edit` as its key would, a move extending the selection with
+    /// `extend` (a read-only field moves, never changes): whether the
+    /// selection or the text changed.
+    #[doc(hidden)]
+    pub fn edit(&self, edit: crate::text_edit::EditAction, extend: bool) -> bool {
+        if edit.changes_text() && self.is_read_only() {
+            return false;
+        }
+        if let Some(gap) = self.hint.gap() {
+            gap.go(None);
+        }
+        if !self.editor.borrow_mut().apply(edit, extend) {
+            return false;
+        }
+        self.position.set(TextPosition {
+            byte_offset: self.editor.borrow().selection().focus,
+            affinity: TextAffinity::After,
+        });
+        self.preferred_x.set(None);
+        if edit.changes_text() {
+            self.hint.value.write(&self.editor);
+        }
+        self.hint.reveal.set(true);
+        self.refresh();
+        true
     }
     fn step(&self, step: fn(&mut TextEditor) -> bool) -> bool {
         if self.is_read_only() || !step(&mut self.editor.borrow_mut()) {
@@ -2936,9 +3060,58 @@ fn memchr_count(byte: u8, bytes: &[u8]) -> usize {
     bytes.iter().filter(|&&b| b == byte).count()
 }
 
+/// A focused field's caret bar at (`cx`, `cy`) in its text, `width` wide:
+/// centred on its place, as Blink's (`caret_left -= caret_width / 2`), no
+/// further back than the line's start, on a whole device pixel of the
+/// line's box (`ClampAndRound`): the text's own, plus how far an aligned
+/// line lies into the field (its lead, a negative `scroll`), as Blink's
+/// line offset is in the caret's rect before it rounds (a right-to-left
+/// field's caret a device pixel from the text's start at 2x and 1.25x
+/// otherwise). A gap's bar as it is placed; within the field's `inner`
+/// width (Blink's clamp: a right-aligned line's start keeps its bar inside),
+/// moved by its `scroll` unless it wraps; then on whole device pixels where it
+/// lies, as Blink's caret rect is (placed by its translation, which paint
+/// adds unsnapped). Out of line: one field a window has focused, so every
+/// other's draw runs none of it.
+#[cold]
+#[inline(never)]
+fn place_caret(
+    scene: &Scene,
+    caret: NodeId,
+    (cx, cy): (f32, f32),
+    width: f32,
+    gap: bool,
+    (inner, wraps): (f32, bool),
+    scroll: (f32, f32),
+) -> Transform {
+    let lead = match wraps {
+        true => 0.,
+        false => (-scroll.0).max(0.),
+    };
+    let left = match gap {
+        true => cx,
+        // Rounded, then no further back than the line's start.
+        false => {
+            crate::scene::device_pixel(cx - width / 2. + lead, scene.pixel_scale()).max(0.) - lead
+        }
+    };
+    let at = Transform {
+        x: match wraps {
+            true => left,
+            false => left - scroll.0,
+        }
+        .min((inner - width).max(0.)),
+        y: cy - scroll.1,
+    };
+    scene.translation_on_pixels(caret, at)
+}
+
 /// An editor's text style as its text shows: `Start` is its right when the
 /// editor runs right to left. Its inner nodes lay out left to right (they
 /// are placed from this layout), so the scene doesn't resolve it for them.
+/// A normal line is the scene's at its pixel scale (`LineHeight::normal_at`),
+/// as its text node's is: the caret and the line's centre in a field are
+/// placed from this layout.
 fn editor_font<'a>(
     scene: &Scene,
     node: NodeId,
@@ -2946,16 +3119,33 @@ fn editor_font<'a>(
 ) -> std::borrow::Cow<'a, FontStyle> {
     use crate::text_layout::TextAlign;
     let rtl = || scene.contains(node) && scene.direction(node) == crate::scene::Direction::Rtl;
+    let scale = scene.pixel_scale();
     let align = match font.align {
         TextAlign::Start if rtl() => TextAlign::Right,
         TextAlign::End if rtl() => TextAlign::Left,
         TextAlign::End => TextAlign::Right,
-        _ => return std::borrow::Cow::Borrowed(font),
+        // A normal line at 1x (or no scale) is the font's own.
+        _ if !(font.line_height.is_normal() && scale > 0. && scale != 1.) => {
+            return std::borrow::Cow::Borrowed(font);
+        }
+        align => align,
     };
-    std::borrow::Cow::Owned(FontStyle {
+    std::borrow::Cow::Owned(editor_font_as(font, align, scale))
+}
+/// `font` aligned to `align`, a normal line at `scale` (`editor_font`): out
+/// of line, as most editors' fonts are their own.
+#[cold]
+#[inline(never)]
+fn editor_font_as(font: &FontStyle, align: crate::text_layout::TextAlign, scale: f32) -> FontStyle {
+    FontStyle {
         align,
+        line_height: if font.line_height.is_normal() {
+            crate::text_layout::LineHeight::normal_at(scale)
+        } else {
+            font.line_height
+        },
         ..font.clone()
-    })
+    }
 }
 
 /// A long text's layout by its lines, the editor's last if the text is the
@@ -3407,6 +3597,10 @@ pub(crate) struct UiStorage {
     wheel_taper: RefCell<Option<WheelTaper>>,
     /// The display's refresh period (`Ui::set_refresh_interval`).
     refresh_interval: Cell<std::time::Duration>,
+    /// When the most recent non-zero wheel/trackpad scroll event was dispatched;
+    /// cleared on clicks/key presses so explicit toggles still animate smoothly
+    /// while virtualized height corrections during scroll snap cleanly.
+    last_scroll_at: Cell<Option<Instant>>,
     /// The host shows drag previews in windows of their own (`set_popup_previews`).
     popup_previews: Cell<bool>,
     pub(crate) scene: Rc<RefCell<Scene>>,
@@ -3422,6 +3616,8 @@ pub(crate) struct UiStorage {
     /// What spare time is for (`crate::spare`).
     spare: crate::spare::SpareWork,
     editors: RefCell<crate::scene::NodeMap<EditorHandle>>,
+    /// Subtrees moved rather than built again (`compose::portable`).
+    pub(crate) portables: crate::portable::Portables,
     /// What takes a person's paste, for the few editors asked to (`View::on_paste`).
     paste_hooks: RefCell<crate::scene::NodeMap<PasteHook>>,
     /// What decides what a copy or cut puts on the clipboard, for the few
@@ -3836,6 +4032,7 @@ impl Ui {
             fixed_zooms: RefCell::new(Vec::new()),
             wheel_taper: RefCell::new(None),
             refresh_interval: Cell::new(std::time::Duration::from_micros(16_667)),
+            last_scroll_at: Cell::new(None),
             popup_previews: Cell::new(false),
             runtime,
             scene: Rc::new(RefCell::new(Scene::new(width, height))),
@@ -3846,6 +4043,7 @@ impl Ui {
             removed: Cell::new(false),
             spare: Default::default(),
             editors: RefCell::default(),
+            portables: Default::default(),
             paste_hooks: RefCell::default(),
             copy_hooks: RefCell::default(),
             editor_layout: RefCell::new(None),
@@ -4042,12 +4240,17 @@ impl Ui {
     /// Append a line of text under `parent`, in the theme's text colour and
     /// size, which assistive technology reads as a label.
     pub fn label(&mut self, parent: NodeId, text: impl Into<String>, style: Style) -> NodeId {
-        let text = text.into();
+        self.label_text(parent, text.into().into(), style)
+    }
+    /// [`Ui::label`] of text as a node holds it.
+    #[doc(hidden)]
+    pub fn label_text(&mut self, parent: NodeId, text: crate::TextStr, style: Style) -> NodeId {
         let theme = self.theme_scope();
         let n = self.scene.borrow_mut().append(
             parent,
             NodeKind::Text {
-                text: text.as_str().into(),
+                // One text for both: its scene entry and its name.
+                text: text.clone(),
                 color: theme.color_untracked(tok::TEXT_PRIMARY),
                 font_size: theme.number_untracked(tok::FONT_SIZE_MD),
             },
@@ -4055,7 +4258,7 @@ impl Ui {
         );
         self.semantics
             .borrow_mut()
-            .set(n, SemanticNode::new(Role::Label, text));
+            .set(n, SemanticNode::of_text(Role::Label, text));
         self.storage.owned.borrow_mut().entry(n).or_default();
         n
     }
@@ -4066,8 +4269,9 @@ impl Ui {
         let a = self.semantics.clone();
         self.bind(n, move || {
             value.with(|v| {
-                scene.borrow_mut().set_text(n, v.as_str());
-                a.borrow_mut().set_label(n, v);
+                let text = crate::TextStr::from(v.as_str());
+                scene.borrow_mut().set_text_str(n, text.clone());
+                a.borrow_mut().set_label_text(n, text);
             });
         });
         n
@@ -5166,12 +5370,37 @@ impl Ui {
             .chain(scene.ancestors(hit))
             .find_map(|node| lines.get(&node).copied())
     }
+    /// The size (width, height, logical points) of the innermost scroll view
+    /// at (`x`, `y`): what GTK's wheel step is worked out from (a notch scrolls
+    /// pow(page, 2/3), the page its view's size that way). `None` over no
+    /// scroll view. Walked once a notch, from what is under the pointer: a
+    /// scroll view keeps nothing for it.
+    #[doc(hidden)]
+    #[cold]
+    pub fn wheel_page_at(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let scene = self.scene.borrow();
+        let hit = scene.hit_test(x, y)?;
+        let content = std::iter::once(hit)
+            .chain(scene.ancestors(hit))
+            .find(|node| scene.is_scroll_content(*node))?;
+        let viewport = scene.world_bounds(scene.parent(content)?);
+        Some((viewport.width, viewport.height))
+    }
     /// A touch pan's phase, for scroll views that page: they follow a pan as a
     /// trackpad's gesture, not as a wheel's notches. Nothing else hears of it, so
     /// a pan of any other view is what it would be without this.
     #[doc(hidden)]
     pub fn paging_gesture(&self, phase: crate::input::ScrollGesture) {
         crate::paging::gesture(self, phase);
+    }
+    /// When the platform says the scroll being dispatched happened (its
+    /// event's own time, on this thread's clock), until set again; `None`:
+    /// when it arrives. Paged views measure how fast the fingers lifted by
+    /// it, as `UIScrollView` does by its touches' times: an app busy drawing
+    /// takes a swipe's events together, so when they arrive says little.
+    #[doc(hidden)]
+    pub fn set_scroll_time(&self, at: Option<Instant>) {
+        crate::paging::set_scroll_time(at);
     }
     pub(crate) fn paging_state(&self) -> &RefCell<crate::paging::State> {
         &self.storage.paging
@@ -5906,6 +6135,10 @@ impl Ui {
         if self.storage.preparing_frame.get() {
             return Ok(());
         }
+        // Portables taken out and not mounted again since go now.
+        if self.storage.portables.any_parked.get() {
+            self.remove_parked();
+        }
         // Drain any folded-row drag-end notifications deferred during a caught
         // panic unwind before settling geometry for the next frame or event.
         self.input.flush_deferred_drag_end();
@@ -6066,9 +6299,9 @@ impl Ui {
             found
         };
         let semantics = self.semantics.borrow();
-        let (role, label) = semantics
-            .get(focused)
-            .map_or((None, String::new()), |s| (Some(s.role), s.label.clone()));
+        let (role, label) = semantics.get(focused).map_or((None, String::new()), |s| {
+            (Some(s.role), s.label.as_str().to_owned())
+        });
         Some(FocusTrail {
             role,
             label,
@@ -7016,6 +7249,17 @@ impl Ui {
     pub(crate) fn wheel_in_window(&self) -> bool {
         self.storage.wheel_in_window.get()
     }
+    /// Whether a non-zero wheel/trackpad scroll event was dispatched within
+    /// `within` without a subsequent click or key press. Used by size-animated
+    /// boxes (`layout = "height"`) to snap virtualized row height corrections
+    /// during scrolling instead of starting multi-frame layout tweens.
+    #[doc(hidden)]
+    pub fn recently_scrolled(&self, within: std::time::Duration) -> bool {
+        self.storage
+            .last_scroll_at
+            .get()
+            .is_some_and(|at| Instant::now().saturating_duration_since(at) <= within)
+    }
     /// Give `event` to the nodes with `dispatch`, with elastic scrolling
     /// around it when that is on, then what the selection and keyboard
     /// scrolling make of it.
@@ -7031,6 +7275,14 @@ impl Ui {
     ) -> crate::input::DispatchResult {
         if acts(&event) {
             self.mark_acted();
+            self.storage.last_scroll_at.set(None);
+        } else if matches!(
+            event,
+            InputEvent::Scroll {
+                delta_x, delta_y, ..
+            } if delta_x != 0. || delta_y != 0.
+        ) {
+            self.storage.last_scroll_at.set(Some(Instant::now()));
         }
         let elastic = self.storage.elastic.borrow().enabled;
         let event = match event {
@@ -7083,6 +7335,13 @@ impl Ui {
             && self.input.captured() == Some(job.owner)
             && self.input.focused() == Some(job.owner)
             && self.input.is_enabled(&self.scene.borrow(), job.owner)
+    }
+    /// Whether a scroll animation driven by timed interactions (elastic bounce,
+    /// paging spring, or animated scroll-into-view) is currently active.
+    pub fn has_scroll_animation(&self) -> bool {
+        crate::elastic::next_step(self).is_some()
+            || crate::paging::next_step(self).is_some()
+            || crate::scroll_reveal::next_step(self).is_some()
     }
     /// Next deadline of a timed interaction: a key sequence waiting, a drag
     /// resting on a destination toward springing it open, or near a scroll
@@ -7306,6 +7565,162 @@ impl Ui {
             }
         }
     }
+    /// Park the portables in `node`'s subtree, each taken out of the tree
+    /// with its own subtree, for its key's next mount: whether `node` was
+    /// one (nothing left to remove).
+    #[cold]
+    #[inline(never)]
+    fn park_portables(&self, node: NodeId) -> bool {
+        if let Some(from) = self.storage.portables.moved_away(node)
+            && self.scene.borrow().contains(from)
+        {
+            return true;
+        }
+        let ids = {
+            let scene = self.scene.borrow();
+            let mut ids = vec![node];
+            let mut i = 0;
+            while i < ids.len() {
+                ids.extend_from_slice(scene.children(ids[i]));
+                i += 1;
+            }
+            ids
+        };
+        let roots = self.storage.portables.roots_in(&ids);
+        // Outermost first (`ids` is breadth first): one inside another goes
+        // with it.
+        let mut parked: Vec<NodeId> = Vec::new();
+        for root in roots {
+            let inside = {
+                let scene = self.scene.borrow();
+                let mut at = scene.parent(root);
+                let mut inside = false;
+                while let Some(p) = at {
+                    if parked.contains(&p) {
+                        inside = true;
+                        break;
+                    }
+                    if p == node {
+                        break;
+                    }
+                    at = scene.parent(p);
+                }
+                inside
+            };
+            if inside {
+                continue;
+            }
+            self.scene.borrow_mut().detach(root);
+            self.storage.portables.park(root);
+            parked.push(root);
+        }
+        parked.first() == Some(&node)
+    }
+    /// Remove the portables still parked: their key was not mounted again,
+    /// nor any inside them (they go too, at once).
+    #[cold]
+    #[inline(never)]
+    fn remove_parked(&self) {
+        for parked in self.storage.portables.take_parked() {
+            self.remove_parked_one(parked);
+        }
+    }
+    /// Remove the parked portable `parked`, and every portable inside it.
+    fn remove_parked_one(&self, parked: NodeId) {
+        if !self.scene.borrow().contains(parked) {
+            return;
+        }
+        let inside = {
+            let scene = self.scene.borrow();
+            let mut ids = vec![parked];
+            let mut i = 0;
+            while i < ids.len() {
+                ids.extend_from_slice(scene.children(ids[i]));
+                i += 1;
+            }
+            ids
+        };
+        self.storage.portables.forget_in(&inside);
+        let root = self.scene.borrow().root();
+        self.scene.borrow_mut().attach(parked, root);
+        let _held = self.runtime.hold_effects();
+        self.remove_as(parked, usize::MAX);
+    }
+    /// Mount `key`'s portable under `parent`: the one parked or mounted
+    /// elsewhere, moved here (its state kept), if there is one.
+    pub(crate) fn take_portable(&self, key: &str, parent: NodeId) -> Option<NodeId> {
+        if self.storage.portables.live.get() == 0 {
+            return None;
+        }
+        let from = {
+            let scene = self.scene.borrow();
+            let root = self
+                .storage
+                .portables
+                .state
+                .borrow()
+                .keys
+                .get(key)
+                .copied()?;
+            match scene.contains(root) {
+                true => scene.parent(root),
+                false => None,
+            }
+        };
+        // Out of a parked one (`parked_top`), that one goes now: what is
+        // left of it would show a hole if mounted again, and its regions,
+        // live until it goes, would find a child gone.
+        let broken = match from {
+            Some(from) if self.storage.portables.any_parked.get() => self
+                .parked_top(from)
+                .filter(|&top| self.parked_top(parent) != Some(top)),
+            _ => None,
+        };
+        let root = self.storage.portables.take(key, from)?;
+        let mut scene = self.scene.borrow_mut();
+        if !scene.contains(root) {
+            return None;
+        }
+        if from.is_some() {
+            scene.detach(root);
+        }
+        scene.attach(root, parent);
+        drop(scene);
+        if let Some(top) = broken {
+            self.remove_parked_one(top);
+        }
+        Some(root)
+    }
+    /// The parked portable `node` is in (or is), if it is in one.
+    #[cold]
+    #[inline(never)]
+    fn parked_top(&self, node: NodeId) -> Option<NodeId> {
+        let scene = self.scene.borrow();
+        let mut top = node;
+        while let Some(parent) = scene.parent(top) {
+            top = parent;
+        }
+        let parked =
+            top != scene.root() && self.storage.portables.state.borrow().parked.contains(&top);
+        parked.then_some(top)
+    }
+    /// `root`, mounted as no portable, as `key`'s if the key names none.
+    pub(crate) fn adopt_portable(&self, key: &std::rc::Rc<str>, root: NodeId) {
+        let named = self
+            .storage
+            .portables
+            .state
+            .borrow()
+            .keys
+            .contains_key(&**key);
+        if !named && self.scene.borrow().contains(root) {
+            self.storage.portables.mounted(key.clone(), root);
+        }
+    }
+    /// `root`, just mounted as `key`'s portable.
+    pub(crate) fn mounted_portable(&self, key: std::rc::Rc<str>, root: NodeId) {
+        self.storage.portables.mounted(key, root);
+    }
     /// Free what `ids`, nodes a large removal took out of the scene, held.
     fn free_removed(&self, ids: &[NodeId]) {
         let owned: Vec<_> = {
@@ -7432,8 +7847,13 @@ impl Ui {
         self.remove_as(node, index);
     }
     #[inline(never)]
-    fn remove_as(&mut self, node: NodeId, index: usize) {
+    fn remove_as(&self, node: NodeId, index: usize) {
         if !self.scene.borrow().contains(node) {
+            return;
+        }
+        // Portables in it are kept, out of the tree, for their key's next
+        // mount (`compose::portable`): only while any is.
+        if self.storage.portables.live.get() != 0 && self.park_portables(node) {
             return;
         }
         let mut ids = vec![node];
@@ -7500,7 +7920,7 @@ impl Ui {
     /// accessibility tree and input at once, and its nodes are freed over
     /// the next frames. Its effects stop now and its components' resources
     /// (tasks, timers, cleanups) drop now, as a small subtree's do.
-    fn remove_large(&mut self, node: NodeId) {
+    fn remove_large(&self, node: NodeId) {
         let (cached_layout, refocus) = self.before_removal(node);
         // No id names its nodes from here: the scene no longer has them.
         let ids = self.scene.borrow_mut().kill(node);
@@ -7716,25 +8136,6 @@ impl Ui {
         let scroll = Rc::new(RefCell::new((0f32, 0f32)));
         // Carries the selection's highlight, made when one first shows.
         let selection_node: Rc<Cell<Option<NodeId>>> = Rc::new(Cell::new(None));
-        // A selection showing when the theme (or the system's accent)
-        // changes takes the new look, as one drawn after it would.
-        {
-            let (node, scene, theme) = (selection_node.clone(), self.scene.clone(), theme.clone());
-            self.bind_marked(root, true, move || {
-                let color = theme.color(tok::SELECTION);
-                let mut s = scene.borrow_mut();
-                if let Some(id) = node.get()
-                    && let Some(shown) = s.text_highlight(id).cloned()
-                {
-                    let look = crate::scene::TextHighlight {
-                        color,
-                        radius: theme.number_untracked(tok::SELECTION_RADIUS).max(0.),
-                        ..shown
-                    };
-                    s.set_text_highlight(id, Some(look));
-                }
-            });
-        }
         self.semantics.borrow_mut().set(
             root,
             SemanticNode::new(
@@ -7796,12 +8197,39 @@ impl Ui {
         let wheel_hint = hint.clone();
         hint.composition_layer.set(Some(preedit_layer));
         let draw_hint = hint.clone();
+        // A selection showing when the theme (or the system's accent)
+        // changes takes the new look, as one drawn after it would; what its
+        // view sets stays.
+        {
+            let (node, scene, theme) = (selection_node.clone(), self.scene.clone(), theme.clone());
+            let hint = hint.clone();
+            self.bind_marked(root, true, move || {
+                let color = theme.color(tok::SELECTION);
+                let own = hint.selection.get();
+                let mut s = scene.borrow_mut();
+                if let Some(id) = node.get()
+                    && let Some(shown) = s.text_highlight(id).cloned()
+                {
+                    let look = crate::scene::TextHighlight {
+                        color: own.background.unwrap_or(color),
+                        radius: own
+                            .radius
+                            .unwrap_or_else(|| theme.number_untracked(tok::SELECTION_RADIUS))
+                            .max(0.),
+                        ..shown
+                    };
+                    s.set_text_highlight(id, Some(look));
+                }
+            });
+        }
         let reveal_caret = hint.clone();
         // Its text's line count and its semantic value, by the revision of
         // the text they are for.
         let draw_line_count: Cell<Option<(u64, usize)>> = Cell::new(None);
         let sized_by_content = Cell::new(false);
-        let draw_semantic_revision: Cell<Option<u64>> = Cell::new(None);
+        // The text's revision told to assistive technology, and whether
+        // as a password's.
+        let draw_semantic_revision: Cell<Option<(u64, bool)>> = Cell::new(None);
         let watched_theme = theme.clone();
         let refresh: Rc<dyn Fn()> = Rc::new(move || {
             let e = edit.borrow();
@@ -7858,6 +8286,7 @@ impl Ui {
                 root_style.clone(),
                 s.text_shaper_revision(),
                 s.content_insets(root),
+                s.pixel_scale(),
             ));
             let padding = if styled {
                 s.content_insets(root)
@@ -8006,7 +8435,7 @@ impl Ui {
             // Selection and policy changes retain the same immutable paint text.
             let paint_text = match s.kind(text) {
                 NodeKind::Text { text, .. } if text.as_ref() == shown_text => text.clone(),
-                _ => std::sync::Arc::from(shown_text),
+                _ => crate::TextStr::from(shown_text),
             };
             s.set_kind(
                 text,
@@ -8017,15 +8446,7 @@ impl Ui {
                 },
             );
             let font = editor_font(&s, root, &font).into_owned();
-            // A password field's placeholder is a hint, not its secret: it
-            // shows as text, while the field's own text stays masked.
-            s.set_font(
-                text,
-                crate::text_layout::FontStyle {
-                    masked: font.masked && shown.is_none(),
-                    ..font.clone()
-                },
-            );
+            s.set_font(text, font.clone());
             let caret_color = draw_hint.caret.get().0.unwrap_or(color);
             s.set_kind(caret, NodeKind::Rect(caret_color));
             let wrap_width = draw_wrap.get().then_some(inner_width.max(1.));
@@ -8148,14 +8569,16 @@ impl Ui {
             // Unwrapped text aligned right (right to left, by default) or
             // centred lies that far into the field while it is narrower:
             // as a scroll before its start, so the caret, selection and
-            // pointer, all placed from the layout, follow it.
+            // pointer, all placed from the layout, follow it. Its end meets
+            // the padding, as Blink's line (no caret's room kept there: an
+            // input's text aligns as a div's does).
             let factor = match font.align {
                 _ if draw_wrap.get() => 0.,
                 crate::text_layout::TextAlign::Right => 1.,
                 crate::text_layout::TextAlign::Center => 0.5,
                 _ => 0.,
             };
-            let lead = (inner_width - 1. - tw).max(0.) * factor;
+            let lead = (inner_width - tw).max(0.) * factor;
             scroll.0 = if lead > 0. {
                 -lead
             } else {
@@ -8189,7 +8612,7 @@ impl Ui {
             // aligns in as the layout does; its placeholder, the field's.
             let aligned_placeholder = factor > 0. && shown.is_some();
             let unwrapped = if aligned_placeholder {
-                (inner_width - 1.).max(1.)
+                inner_width.max(1.)
             } else if factor > 0. {
                 tw + 0.01
             } else {
@@ -8298,7 +8721,7 @@ impl Ui {
                                 s.append(
                                     layer,
                                     NodeKind::Text {
-                                        text: std::sync::Arc::from(""),
+                                        text: crate::TextStr::empty(),
                                         color,
                                         font_size: size,
                                     },
@@ -8340,7 +8763,7 @@ impl Ui {
                                         s.set_kind(
                                             *id,
                                             NodeKind::Text {
-                                                text: line.to_arc(),
+                                                text: line.to_arc().into(),
                                                 color,
                                                 font_size: size,
                                             },
@@ -8398,9 +8821,21 @@ impl Ui {
                 }
                 drop(pool);
             }
-            s.set_transform(
-                caret,
-                Transform {
+            // Only a focused field shows a caret (`caret_shown`), and focus
+            // draws again: its bar is placed as Blink's (`place_caret`), every
+            // other field's where it was.
+            let focused = *focus.borrow();
+            let placed = match focused {
+                true => place_caret(
+                    &s,
+                    caret,
+                    (cx, cy),
+                    caret_width,
+                    gap_at.is_some(),
+                    (inner_width, draw_wrap.get()),
+                    *scroll,
+                ),
+                false => Transform {
                     x: if draw_wrap.get() {
                         cx.min((inner_width - caret_width).max(0.))
                     } else {
@@ -8408,12 +8843,16 @@ impl Ui {
                     },
                     y: cy - scroll.1,
                 },
-            );
+            };
+            s.set_transform(caret, placed);
             let mut effects = s.effects(caret);
-            // Read-only text shows a selection but no caret.
+            // Read-only text shows a selection but no caret, and a selection
+            // shows no caret beside it, as AppKit's (`shouldDrawInsertionPoint`),
+            // GTK's and Chrome's don't: Windows' edit controls keep theirs.
             // Untracked: a window's activity changing shows or hides the
             // caret itself (`caret_blink::window_active_changed`), no draw.
-            let caret_shown = *focus.borrow()
+            let caret_shown = focused
+                && (cfg!(windows) || selection.range().is_empty())
                 && !caret_clipped
                 && draw_window
                     .upgrade()
@@ -8440,11 +8879,9 @@ impl Ui {
             // focus), as AppKit's do: the selection is kept, and shows again when the
             // focus comes back. Read-only text gives its up on blur.
             let away = draw_window_blurred.get();
-            let held = away == AWAY_MENU
-                && !*focus.borrow()
-                && context_menu_holds(&draw_storage, root, true);
-            let shows_selection =
-                *focus.borrow() || away == AWAY_WINDOW || draw_read_only.get() || held;
+            let held =
+                away == AWAY_MENU && !focused && context_menu_holds(&draw_storage, root, true);
+            let shows_selection = focused || away == AWAY_WINDOW || draw_read_only.get() || held;
             // With a line more each way, so the lines in view know what they
             // meet: a selection running on past the edge is not rounded off.
             let rects: Vec<_> =
@@ -8458,6 +8895,8 @@ impl Ui {
                         .into_iter()
                         .filter_map(|r| {
                             let y = r.y - scroll.1;
+                            // (Its edges land on device pixels as it is drawn:
+                            // `TextHighlight::device_rects`.)
                             (y + r.height > -line_height && y < inner_height + line_height)
                                 .then_some((r.x - scroll.0, y, r.width, r.height))
                         })
@@ -8890,19 +9329,26 @@ impl Ui {
                 let mut style = fixed(inner_width, inner_height);
                 style.padding = 1.;
                 s.set_style(id, style);
+                // Its view's look, else the theme's.
+                let own = draw_hint.selection.get();
                 let highlight = crate::scene::TextHighlight {
                     // In the back while a menu has the focus.
-                    color: theme.color_untracked(if held {
-                        tok::SELECTION_INACTIVE
-                    } else {
-                        tok::SELECTION
+                    color: own.background.unwrap_or_else(|| {
+                        theme.color_untracked(if held {
+                            tok::SELECTION_INACTIVE
+                        } else {
+                            tok::SELECTION
+                        })
                     }),
                     rects: rects
                         .into_iter()
                         .map(|(x, y, w, h)| Rect::new(x, y, w, h))
                         .collect(),
-                    text_color: None,
-                    radius: theme.number_untracked(tok::SELECTION_RADIUS).max(0.),
+                    text_color: own.text,
+                    radius: own
+                        .radius
+                        .unwrap_or_else(|| theme.number_untracked(tok::SELECTION_RADIUS))
+                        .max(0.),
                 };
                 s.set_text_highlight(id, Some(highlight));
             }
@@ -8958,7 +9404,7 @@ impl Ui {
                 numbers.push(s.append(
                     gutter,
                     NodeKind::Text {
-                        text: std::sync::Arc::from(""),
+                        text: crate::TextStr::empty(),
                         color,
                         font_size: size,
                     },
@@ -8994,7 +9440,7 @@ impl Ui {
                     s.set_kind(
                         *id,
                         NodeKind::Text {
-                            text: std::sync::Arc::from(label),
+                            text: crate::TextStr::from(label),
                             color,
                             font_size: size,
                         },
@@ -9145,28 +9591,45 @@ impl Ui {
                 }));
             }
             let mut semantics = sem.borrow_mut();
-            // A password field tells assistive technology a bullet per
-            // character, as it draws, never its text; its selection is
-            // moved onto those bullets.
-            let secure = draw_hint.secure.get();
-            let told = |offset: usize| {
-                if secure {
-                    e.slice(0..offset).chars().count() * SECURE_MASK.len_utf8()
-                } else {
-                    offset
-                }
-            };
-            let told_selection = (told(selection.anchor), told(selection.focus));
-            // The text, when it changed (a long document isn't compared on a
-            // scroll); the selection always.
-            if draw_semantic_revision.get() == Some(e.revision()) {
-                semantics.update_text_selection(root, told_selection, draw_read_only.get());
-            } else if secure {
-                let masked: String =
-                    std::iter::repeat_n(SECURE_MASK, e.text().chars().count()).collect();
-                semantics.update_text_input(root, &masked, told_selection, draw_read_only.get());
-                draw_semantic_revision.set(Some(e.revision()));
+            // A password's text is a bullet per character to assistive
+            // technology, as a platform's secure field is: never the text.
+            // Otherwise the text, when it changed (a long document isn't
+            // compared on a scroll); the selection always.
+            if draw_hint.secure.get() {
+                secure_semantics(
+                    &mut semantics,
+                    root,
+                    &e,
+                    (selection.anchor, selection.focus),
+                    draw_read_only.get(),
+                    &draw_semantic_revision,
+                );
+            } else if cfg!(any(target_os = "macos", windows))
+                && let Some(preedit) = e.preedit()
+                && compositions_told()
+            {
+                composing_semantics(
+                    &mut semantics,
+                    root,
+                    &e,
+                    preedit,
+                    draw_read_only.get(),
+                    &draw_semantic_revision,
+                );
+            } else if draw_semantic_revision.get() == Some((e.revision(), false)) {
+                semantics.update_text_selection(
+                    root,
+                    (selection.anchor, selection.focus),
+                    draw_read_only.get(),
+                );
             } else {
+                // No longer a password's.
+                if draw_semantic_revision
+                    .get()
+                    .is_some_and(|(_, secure)| secure)
+                {
+                    semantics.set_secure(root, false);
+                }
                 match e.long_text() {
                     // A long text shared, not copied.
                     Some(text) => semantics.update_long_text_input(
@@ -9182,7 +9645,7 @@ impl Ui {
                         draw_read_only.get(),
                     ),
                 }
-                draw_semantic_revision.set(Some(e.revision()));
+                draw_semantic_revision.set(Some((e.revision(), false)));
             }
             // Its atoms, each one unit to a reader (a text area with atoms
             // alone: most never have one).
@@ -9718,8 +10181,16 @@ impl Ui {
                     }
                     // Focus coming to it, not its window coming back.
                     let dropped = gesture.dropped.replace(false);
+                    // A single-line field reached by Tab or an assistive
+                    // technology selects its text, as AppKit's, GTK's, a
+                    // Win32 dialog's and a browser's fields do; not by a
+                    // press or a program.
+                    let navigated = !multiline
+                        && input_storage
+                            .upgrade()
+                            .is_some_and(|storage| storage.input.focus_by_navigation());
                     // Back from its window or a menu: its selection as it was.
-                    if hint.select_on_focus.get()
+                    if (hint.select_on_focus.get() || navigated)
                         && window_blurred.replace(AWAY_NOT) == AWAY_NOT
                         && !dropped
                     {
@@ -9839,6 +10310,34 @@ impl Ui {
                 }
                 InputEvent::SetTextSelection { anchor, focus } => {
                     let mut edit = editor.borrow_mut();
+                    // A password's offsets count the bullets it tells.
+                    let (anchor, focus) = match hint.secure.get() {
+                        true => {
+                            let text = edit.text();
+                            let at = |told: usize| {
+                                let chars = told / '\u{2022}'.len_utf8();
+                                text.char_indices().nth(chars).map_or(text.len(), |(i, _)| i)
+                            };
+                            (at(anchor), at(focus))
+                        }
+                        // Where a composition is told in the text
+                        // (`composing_semantics`): offsets after it are
+                        // the committed text's less its length, and one
+                        // inside it is where it began.
+                        false => match edit.preedit() {
+                            Some(preedit) if compositions_told() => {
+                                let start = edit.selection().range().start;
+                                let end = start + preedit.text.len();
+                                let at = |told: usize| match told {
+                                    _ if told <= start => told,
+                                    _ if told >= end => told - preedit.text.len(),
+                                    _ => start,
+                                };
+                                (at(anchor), at(focus))
+                            }
+                            _ => (anchor, focus),
+                        },
+                    };
                     edit.set_selection(anchor, focus);
                     position.set(TextPosition {
                         byte_offset: edit.selection().focus,
@@ -10013,7 +10512,7 @@ impl Ui {
                 }
                 InputEvent::PointerMove { x, y } if gesture.text_press.get().is_some() => {
                     let (px, py, _) = gesture.text_press.get().unwrap();
-                    if (x - px).hypot(y - py) > cx.drag_threshold() {
+                    if crate::input::past_drag_threshold(x - px, y - py, cx.drag_threshold()) {
                         gesture.text_press.set(None);
                         let edit = editor.borrow();
                         let range = edit.selection().range();
@@ -11464,7 +11963,7 @@ fn paint_line_marks(
                 s.set_kind(
                     id,
                     NodeKind::Text {
-                        text: label.clone(),
+                        text: label.clone().into(),
                         color: *label_color,
                         font_size: *label_size,
                     },
@@ -11678,7 +12177,7 @@ fn place_lines_in_room(
             s.append(
                 parent,
                 NodeKind::Text {
-                    text: std::sync::Arc::from(""),
+                    text: crate::TextStr::empty(),
                     color,
                     font_size: size,
                 },
@@ -11715,7 +12214,7 @@ fn place_lines_in_room(
                     s.set_kind(
                         *id,
                         NodeKind::Text {
-                            text: line.to_arc(),
+                            text: line.to_arc().into(),
                             color,
                             font_size: size,
                         },
@@ -12099,6 +12598,90 @@ fn acts(event: &InputEvent) -> bool {
             | InputEvent::SetValue(_)
             | InputEvent::SetNumericValue(_)
     )
+}
+
+thread_local! {
+    /// Whether this thread's text inputs tell a composition in their text
+    /// (`tell_compositions`), on Windows.
+    static COMPOSITIONS_TOLD: Cell<bool> = const { Cell::new(false) };
+}
+/// Whether a text input tells assistive technology an input method's
+/// composition in its text (`composing_semantics`): always on macOS, as
+/// NSTextField's and NSTextView's value and selected range have it
+/// (VoiceOver reads the marked text from them); on Windows where its
+/// window's input methods compose through the Text Services Framework, as
+/// RichEdit's and WPF's TextBox's UI Automation value and selection have
+/// it, not through IMM32 (a Win32 edit's haven't); never on Linux, as a
+/// GtkEntry's text hasn't.
+fn compositions_told() -> bool {
+    cfg!(target_os = "macos") || (cfg!(windows) && COMPOSITIONS_TOLD.with(Cell::get))
+}
+/// Whether this thread's text inputs tell a composition in their text, on
+/// Windows (`compositions_told`): the host's, as its windows take the Text
+/// Services Framework. Elsewhere nothing changes.
+#[doc(hidden)]
+pub fn tell_compositions(on: bool) {
+    COMPOSITIONS_TOLD.with(|told| told.set(on));
+}
+
+/// A text input's semantics while an input method composes in it, where the
+/// composition is told (`compositions_told`; a text input's refresh, out of
+/// line: few frames compose): its text as it shows, the composition in place
+/// of the selection, and the selection the input method's in the
+/// composition. The text is told again once the composition ends.
+#[cold]
+#[inline(never)]
+fn composing_semantics(
+    semantics: &mut Semantics,
+    root: NodeId,
+    e: &TextEditor,
+    preedit: &crate::text_edit::Preedit,
+    read_only: bool,
+    revision: &Cell<Option<(u64, bool)>>,
+) {
+    let range = e.selection().range();
+    let (from, to) = preedit
+        .cursor
+        .unwrap_or((preedit.text.len(), preedit.text.len()));
+    let told = (range.start + from, range.start + to);
+    match e.long_text() {
+        Some(text) => {
+            let mut shown = text.clone();
+            shown.replace_range(range, &preedit.text);
+            semantics.update_long_text_input(root, &shown, told, read_only);
+        }
+        None => {
+            let mut shown = e.text().into_owned();
+            shown.replace_range(range, &preedit.text);
+            semantics.update_text_input(root, &shown, told, read_only);
+        }
+    }
+    revision.set(None);
+}
+
+/// A password's semantics (a text input's refresh, out of line: most aren't
+/// one): a bullet per character, its selection counted in bullets, the
+/// bullets told again only when the text changed.
+#[cold]
+#[inline(never)]
+fn secure_semantics(
+    semantics: &mut Semantics,
+    root: NodeId,
+    e: &TextEditor,
+    (anchor, focus): (usize, usize),
+    read_only: bool,
+    revision: &Cell<Option<(u64, bool)>>,
+) {
+    let bullets = |at: usize| e.slice(0..at.min(e.len())).chars().count() * '\u{2022}'.len_utf8();
+    let told = (bullets(anchor), bullets(focus));
+    semantics.set_secure(root, true);
+    if revision.get() == Some((e.revision(), true)) {
+        semantics.update_text_selection(root, told, read_only);
+    } else {
+        let text = "\u{2022}".repeat(e.text().chars().count());
+        semantics.update_text_input(root, &text, told, read_only);
+        revision.set(Some((e.revision(), true)));
+    }
 }
 
 #[cfg(test)]
@@ -13942,5 +14525,28 @@ mod hover_once_tests {
         let (_offset, view) = rows(&mut ui);
         ui.dispatch(InputEvent::PointerMove { x: 50., y: 130. });
         assert_eq!(ui.input.hovered(), row(&view, 6), "before any frame");
+    }
+
+    #[test]
+    fn recently_scrolled_tracks_wheel_and_clears_on_click() {
+        let mut ui = Ui::new(400., 400.);
+        let (_offset, _view) = rows(&mut ui);
+        assert!(!ui.recently_scrolled(std::time::Duration::from_millis(120)));
+        ui.dispatch(InputEvent::Scroll {
+            x: 50.,
+            y: 50.,
+            delta_x: 0.,
+            delta_y: 24.,
+        });
+        assert!(ui.recently_scrolled(std::time::Duration::from_millis(120)));
+        ui.dispatch(InputEvent::PointerDown {
+            x: 50.,
+            y: 50.,
+            button: crate::input::PointerButton::Primary,
+        });
+        assert!(
+            !ui.recently_scrolled(std::time::Duration::from_millis(120)),
+            "clicks clear scroll flag so explicit fold/unfold transitions still animate"
+        );
     }
 }

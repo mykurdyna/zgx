@@ -91,6 +91,64 @@ impl Typography {
         }
     }
 }
+/// Whether `cold` sets what `css_layers` lays (`bg_clip`, `bg_size`...):
+/// out of line, as few styles have any.
+#[inline(never)]
+fn lays_as_css(cold: &crate::style::ColdStyles) -> bool {
+    cold.background != Default::default()
+        || cold.background_layers.is_some()
+        || cold.border_image.is_some()
+}
+/// `quad`'s decoration laid as CSS lays its background (`css_layers`) if it
+/// needs to be: a gradient, or what `cold` sets (`bg_clip`, `bg_size`,
+/// `bg_layers`, `border_image`...), the content box inside `style`'s
+/// padding. Out of line, as few boxes have either: others keep their
+/// decoration as it is.
+#[cold]
+#[inline(never)]
+fn relaid(
+    quad: &mut QuadStyle,
+    cold: Option<&crate::style::ColdStyles>,
+    style: &crate::scene::Style,
+) {
+    let linear = quad.decoration.as_deref().is_some_and(|detail| {
+        matches!(
+            detail.background,
+            Some(crate::decoration::Background::Linear { .. })
+        )
+    });
+    if !linear && !cold.is_some_and(lays_as_css) {
+        return;
+    }
+    let css = &cold.map_or_else(Default::default, |cold| cold.background);
+    let list = cold.and_then(|cold| cold.background_layers.as_deref());
+    let border_image = cold.and_then(|cold| {
+        let paint = cold.border_image.clone()?;
+        Some(cold.border_image_css.with(paint))
+    });
+    let content = std::iter::once(css)
+        .chain(list.into_iter().flatten().map(|layer| &layer.css))
+        .any(|css| {
+            [css.clip, css.origin].contains(&Some(crate::decoration::BackgroundBox::Content))
+        });
+    let padding = match content {
+        // The content box is the padding box less the padding.
+        true => style
+            .padding_edges
+            .unwrap_or(crate::scene::Insets::all(style.padding)),
+        false => crate::scene::Insets::default(),
+    };
+    // A plain box laid (its colour cut to its content) is laid from no
+    // decoration, and keeps none if it lays nothing.
+    let plain = quad.decoration.is_none();
+    if plain {
+        quad.decoration = Some(Default::default());
+    }
+    quad.decoration = match crate::decoration::css_layers(quad, css, list, border_image, padding) {
+        Some(laid) => Some(laid),
+        None => quad.decoration.take().filter(|_| !plain),
+    };
+}
 /// A colour, read from `scope` if it is a token (subscribing).
 #[inline(always)]
 fn resolve_color(color: Themed<Color>, scope: Option<&ThemeScope>) -> Color {
@@ -191,6 +249,32 @@ pub(crate) struct Variants {
     /// reactive_interaction`): they replace the four above when it returns
     /// them.
     pub reactive: Option<InteractionStyles>,
+}
+/// A view's own interaction styles, the four its builder calls set. A
+/// widget's defaults are added as it mounts, and styles that change
+/// (`View::reactive_interaction`) are rare and kept in its `Rare`: a view
+/// moves whole through every builder call and level of mounting, and all
+/// of `Variants` inline took it past 512 bytes, a copy's step.
+#[derive(Default)]
+pub(crate) struct ViewVariants {
+    pub(crate) hover: Option<Box<Styles>>,
+    pub(crate) active: Option<Box<Styles>>,
+    pub(crate) focus: Option<Box<Styles>>,
+    pub(crate) disabled: Option<Box<Styles>>,
+}
+impl ViewVariants {
+    /// Its variants, taken out of it, with the changing styles `rare`
+    /// holds; a widget's defaults are added as it mounts.
+    pub(crate) fn take(&mut self, rare: Option<&mut crate::compose::Rare>) -> Variants {
+        Variants {
+            hover: self.hover.take(),
+            active: self.active.take(),
+            focus: self.focus.take(),
+            disabled: self.disabled.take(),
+            defaults: [None; 3],
+            reactive: rare.and_then(|r| r.reactive_interaction.take()),
+        }
+    }
 }
 /// What a box laid out as its child with nothing to style passes on: the
 /// typography around it (`mount_style_with_intrinsic`), its own work kept
@@ -734,29 +818,17 @@ fn set_sizes(styles: &mut Styles, sizes: Sizes) {
 }
 /// `style` with `next`'s box fields, as `apply_resolved` sets them.
 fn patch_sizes(style: &mut crate::scene::Style, next: &Styles) {
-    if sets_width(next) {
+    if next.width.is_some() || next.width_percent.is_some() {
         style.width = next.width.get();
         style.width_percent = next.width_percent.get();
     }
-    if sets_height(next) {
+    if next.height.is_some() || next.height_percent.is_some() {
         style.height = next.height.get();
         style.height_percent = next.height_percent.get();
     }
     if let Some(margin) = next.margin {
         style.margin = margin;
     }
-}
-/// Whether `styles` sets a width, `auto` (`w_auto`) included: it replaces
-/// the one under it, a scroll view's default too.
-fn sets_width(styles: &Styles) -> bool {
-    use crate::style::bit;
-    styles.set_bits() & (bit::WIDTH | bit::WIDTH_PERCENT) != 0
-}
-/// Whether `styles` sets a height, `auto` (`h_auto`) included, as
-/// `sets_width`.
-fn sets_height(styles: &Styles) -> bool {
-    use crate::style::bit;
-    styles.set_bits() & (bit::HEIGHT | bit::HEIGHT_PERCENT) != 0
 }
 /// A computed style (`View::reactive_style`), written into its caller's
 /// slot: returned, the 440-byte style was copied once made, a tenth of
@@ -767,7 +839,7 @@ pub(crate) type DynamicStyle = Box<dyn FnMut(&mut Option<Styles>)>;
 pub(crate) fn mount_style_with_intrinsic(
     ui: &mut Ui,
     node: NodeId,
-    base: Styles,
+    mut base: Styles,
     inherited: Signal<Typography>,
     mut dynamic: Option<DynamicStyle>,
     variants: Variants,
@@ -810,7 +882,6 @@ pub(crate) fn mount_style_with_intrinsic(
             ),
         );
     }
-    let mut base = base;
     let mut reactive = variants.reactive;
     // A node setting no typography (nor through a variant or a dynamic
     // style) shows its parent's: it passes that signal on, not a copy.
@@ -1193,12 +1264,12 @@ pub(crate) fn mount_style_with_intrinsic(
                     // As `Styles::merge` lays them over the base.
                     use crate::style::bit;
                     let next = &mut applied.0;
-                    if sets_width(now) {
+                    if now.width.is_some() || now.width_percent.is_some() {
                         let fields = next.fields_mut(bit::WIDTH | bit::WIDTH_PERCENT);
                         fields.width = now.width;
                         fields.width_percent = now.width_percent;
                     }
-                    if sets_height(now) {
+                    if now.height.is_some() || now.height_percent.is_some() {
                         let fields = next.fields_mut(bit::HEIGHT | bit::HEIGHT_PERCENT);
                         fields.height = now.height;
                         fields.height_percent = now.height_percent;
@@ -1468,6 +1539,9 @@ pub(crate) fn mount_style_with_intrinsic(
                             .unwrap_or(parent.font.underline.is_some())
                             .then(|| crate::text_layout::TextUnderline::new(offset))
                     },
+                    // The scene gives it its own (`Scene::set_font`).
+                    #[cfg(target_os = "macos")]
+                    device_scale: crate::text_layout::DeviceScale::ONE,
                 },
             }
         };
@@ -1764,11 +1838,11 @@ fn apply_resolved(
     let rare = resolved.rare();
     macro_rules! dimension { ($($field:ident),* $(,)?) => { $(if let Some(value) = rare.$field { style.$field = Some(value); })* }; }
     dimension!(min_width, max_width, min_height, max_height);
-    if sets_width(resolved) {
+    if resolved.width.is_some() || resolved.width_percent.is_some() {
         style.width = resolved.width.get();
         style.width_percent = resolved.width_percent.get();
     }
-    if sets_height(resolved) {
+    if resolved.height.is_some() || resolved.height_percent.is_some() {
         style.height = resolved.height.get();
         style.height_percent = resolved.height_percent.get();
     }
@@ -1790,12 +1864,11 @@ fn apply_resolved(
     if style.absolute {
         style.relative = false;
     }
-    // A size set here, `auto` included, is a constraint, not the default it
-    // replaces.
-    if sets_width(resolved) {
+    // A size set here is a constraint, not the default it replaces.
+    if resolved.width.is_some() || resolved.width_percent.is_some() {
         style.intrinsic_width = false;
     }
-    if sets_height(resolved) {
+    if resolved.height.is_some() || resolved.height_percent.is_some() {
         style.intrinsic_height = false;
     }
     if let Some(value) = rare.fade_edges {
@@ -1839,7 +1912,19 @@ fn apply_resolved(
     }
 
     let mut content_options = crate::layout::LayoutOptions::default();
+    // A scroll view's padding is its content's, as CSS's scroll container's
+    // is: it scrolls with what it holds, and the view clips at its padding
+    // box, not inside it. (A menu's stays put around what scrolls.)
+    let mut content_padding = None;
     if layout_target {
+        if content_layout.is_some_and(|content| ui.scene.borrow().is_scroll_content(content)) {
+            let padding = style
+                .padding_edges
+                .take()
+                .unwrap_or(crate::scene::Insets::all(style.padding));
+            style.padding = 0.;
+            content_padding = (padding != crate::scene::Insets::default()).then_some(padding);
+        }
         style.gap = 0.;
         style.align = crate::scene::Align::Stretch;
         style.justify = crate::scene::Justify::Start;
@@ -1895,6 +1980,8 @@ fn apply_resolved(
     if let Some(content) = content_layout {
         let mut content_style = scene.style(content);
         content_style.gap = resolved.gap.get().unwrap_or(0.);
+        content_style.padding = 0.;
+        content_style.padding_edges = content_padding;
         content_style.align = resolved.align.unwrap_or(crate::scene::Align::Stretch);
         content_style.justify = resolved.justify.unwrap_or(crate::scene::Justify::Start);
         content_style.layout_options =
@@ -1968,6 +2055,7 @@ fn apply_resolved(
                 || resolved.rare().shadows.is_some()
                 || resolved.rare().inset_shadows.is_some()
                 || resolved.rare().clip_feather.is_some()
+                || resolved.rare().cold.as_deref().is_some_and(lays_as_css)
             {
                 let mut detail = quad.decoration.as_deref().cloned().unwrap_or_default();
                 if let Some(value) = &resolved.paint_background {
@@ -1997,8 +2085,18 @@ fn apply_resolved(
                     detail.clip_feather = value;
                 }
                 corners = detail.corners.is_some() | sides;
+                // A gradient, or what a style's rarer fields set: laid as
+                // CSS lays them, out of line.
+                let relay = resolved.rare().cold.is_some()
+                    || matches!(
+                        detail.background,
+                        Some(crate::decoration::Background::Linear { .. })
+                    );
                 quad.decoration = (detail != crate::decoration::Decoration::default())
                     .then(|| std::sync::Arc::new(detail));
+                if relay {
+                    relaid(&mut quad, resolved.rare().cold.as_deref(), &style);
+                }
             }
             if quad == QuadStyle::default() {
                 NodeKind::Container(if layout_target {
@@ -2077,6 +2175,10 @@ fn apply_rare(
     if crate::style::is_no_rare(rare) && !scene.is_special(node) {
         return;
     }
+    // A maximum, on what may grow: its line may lay it out last.
+    if rare.max_width.is_some() || rare.max_height.is_some() {
+        scene.note_deferring(node);
+    }
     let cold = rare.cold.as_deref();
     if cold.is_some() || scene.has_cold_styles(target) || scene.has_cold_styles(node) {
         let template = cold.and_then(|cold| cold.grid_template.as_ref());
@@ -2093,6 +2195,7 @@ fn apply_rare(
         }
         scene.set_text_shadows(node, cold.and_then(|cold| cold.text_shadows.clone()));
         scene.set_drop_shadow(node, cold.and_then(|cold| cold.drop_shadow()));
+        scene.set_clip_path(node, cold.and_then(|cold| cold.clip_path()));
         scene.set_image_slice(
             node,
             cold.and_then(|cold| cold.image_slice.as_deref().copied()),

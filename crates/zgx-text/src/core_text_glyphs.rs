@@ -6,6 +6,7 @@
 //! offset, placed from the pen position, for the atlas to take like any
 //! other. Its strokes are thickened as macOS's font smoothing thickens them
 //! for the text's colour (`CacheKeyFlags::SMOOTHING`, `text::smoothing`).
+//! Apple Color Emoji's glyphs are drawn so too, in colour (`emoji_image`).
 use cosmic_text::{CacheKey, CacheKeyFlags, FontSystem, Placement, SwashContent, SwashImage};
 use rustc_hash::FxHashMap;
 use std::{
@@ -47,6 +48,13 @@ pub(crate) struct CGAffineTransform {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFDataCreate(allocator: CFTypeRef, bytes: *const u8, length: isize) -> CFTypeRef;
+    fn CFDataCreateWithBytesNoCopy(
+        allocator: CFTypeRef,
+        bytes: *const u8,
+        length: isize,
+        bytes_deallocator: CFTypeRef,
+    ) -> CFTypeRef;
+    fn CFAllocatorCreate(allocator: CFTypeRef, context: *mut AllocatorContext) -> CFTypeRef;
     fn CFArrayGetCount(array: CFTypeRef) -> isize;
     fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> CFTypeRef;
     fn CFStringGetCString(string: CFTypeRef, buffer: *mut u8, size: isize, encoding: u32) -> bool;
@@ -75,6 +83,7 @@ unsafe extern "C" {
 #[link(name = "CoreText", kind = "framework")]
 unsafe extern "C" {
     fn CTFontManagerCreateFontDescriptorsFromData(data: CFTypeRef) -> CFTypeRef;
+    fn CTFontManagerCreateFontDescriptorFromData(data: CFTypeRef) -> CFTypeRef;
     fn CTFontManagerCreateFontDescriptorsFromURL(url: CFTypeRef) -> CFTypeRef;
     fn CTFontDescriptorCreateWithNameAndSize(name: CFTypeRef, size: f64) -> CFTypeRef;
     fn CTFontDescriptorCreateCopyWithVariation(
@@ -135,9 +144,17 @@ unsafe extern "C" {
     fn CGContextSetAllowsFontSubpixelQuantization(context: CFTypeRef, on: bool);
     fn CGContextSetShouldSubpixelQuantizeFonts(context: CFTypeRef, on: bool);
     fn CGContextClearRect(context: CFTypeRef, rect: CGRect);
+    fn CGColorSpaceCreateDeviceRGB() -> CFTypeRef;
+    fn CGContextSaveGState(context: CFTypeRef);
+    fn CGContextRestoreGState(context: CFTypeRef);
+    fn CGContextConcatCTM(context: CFTypeRef, transform: CGAffineTransform);
 }
 /// `kCGImageAlphaOnly`: a context of one alpha byte a pixel.
 const ALPHA_ONLY: u32 = 7;
+/// `kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little`: four
+/// bytes a pixel, blue, green, red and alpha, premultiplied (Skia's
+/// `kCGBitmapByteOrder32Host` on a Mac), as Chrome draws a colour glyph.
+const BGRA: u32 = 2 | (2 << 12);
 /// `kCTFontOrientationHorizontal`.
 const HORIZONTAL: u32 = 1;
 /// `kCFStringEncodingUTF8`.
@@ -152,6 +169,21 @@ const OPSZ: i32 = i32::from_be_bytes(*b"opsz");
 /// alike, so a run of them makes one font. A zoom gives sizes enough to
 /// clear it now and then.
 const FONTS: usize = 64;
+
+/// `CFAllocatorContext`: an allocator's callbacks, here one that only lets
+/// go of bytes it never allocated (`first_face`).
+#[repr(C)]
+struct AllocatorContext {
+    version: isize,
+    info: *mut c_void,
+    retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
+    release: Option<extern "C" fn(*const c_void)>,
+    copy_description: Option<extern "C" fn(*const c_void) -> CFTypeRef>,
+    allocate: Option<extern "C" fn(isize, usize, *mut c_void) -> *mut c_void>,
+    reallocate: Option<extern "C" fn(*mut c_void, isize, usize, *mut c_void) -> *mut c_void>,
+    deallocate: Option<extern "C" fn(*mut c_void, *mut c_void)>,
+    preferred_size: Option<extern "C" fn(isize, usize, *mut c_void) -> isize>,
+}
 
 /// A Core Foundation object this holds a reference to.
 struct Owned(CFTypeRef);
@@ -179,9 +211,15 @@ struct Cache {
 type FontSlot = (cosmic_text::fontdb::ID, u32, bool, u16, u16);
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
+    /// For tests: faces read as before the first of their bytes was tried
+    /// (`read_faces_whole`), and how many were that first face.
+    static WHOLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FIRST_FACES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The bitmap glyphs are drawn into, kept: made, set up and released
     /// for each glyph, a context costs as much as the glyph's drawing.
     static CANVAS: RefCell<Option<Canvas>> = const { RefCell::new(None) };
+    /// The one colour glyphs are drawn into (`emoji_image`), kept likewise.
+    static COLOR_CANVAS: RefCell<Option<Canvas>> = const { RefCell::new(None) };
 }
 /// A one-byte-a-pixel context over `pixels`, `width` by `height`, set up to
 /// draw glyphs as macOS draws its text: each glyph cleared for and drawn in
@@ -192,24 +230,36 @@ struct Canvas {
     pixels: Vec<u8>,
     width: usize,
     height: usize,
+    /// Bytes a pixel: 1 (coverage) or 4 (colour, `BGRA`).
+    depth: usize,
 }
 impl Canvas {
     /// One at least `width` by `height`, grown in steps of 64 so a few
-    /// sizes make all of them.
-    fn at_least(width: usize, height: usize) -> Option<Canvas> {
+    /// sizes make all of them: of coverage, or of `color` (premultiplied
+    /// `BGRA` in the device's RGB, as Skia draws a colour glyph on macOS).
+    fn at_least(width: usize, height: usize, color: bool) -> Option<Canvas> {
         let (width, height) = (width.next_multiple_of(64), height.next_multiple_of(64));
-        let mut pixels = vec![0u8; width * height];
-        // SAFETY: `pixels` is the context's `width` by `height` bytes, kept
-        // beside it in `Canvas` and dropped after it.
+        let depth = if color { 4 } else { 1 };
+        let mut pixels = vec![0u8; width * height * depth];
+        // SAFETY: `pixels` is the context's `width` by `height` pixels of
+        // `depth` bytes, kept beside it in `Canvas` and dropped after it;
+        // the colour space is released once, the context keeping its own.
         unsafe {
+            let space = match color {
+                true => match CGColorSpaceCreateDeviceRGB() {
+                    space if space.is_null() => return None,
+                    space => Some(Owned(space)),
+                },
+                false => None,
+            };
             let context = CGBitmapContextCreate(
                 pixels.as_mut_ptr().cast(),
                 width,
                 height,
                 8,
-                width,
-                std::ptr::null(),
-                ALPHA_ONLY,
+                width * depth,
+                space.as_ref().map_or(std::ptr::null(), |space| space.0),
+                if color { BGRA } else { ALPHA_ONLY },
             );
             if context.is_null() {
                 return None;
@@ -225,6 +275,7 @@ impl Canvas {
                 pixels,
                 width,
                 height,
+                depth,
             })
         }
     }
@@ -239,24 +290,34 @@ pub(crate) fn rest() {
         cache.last = None;
     });
     CANVAS.with_borrow_mut(|canvas| *canvas = None);
+    COLOR_CANVAS.with_borrow_mut(|canvas| *canvas = None);
 }
 /// The largest canvas kept between glyphs, a side in pixels: a glyph past
 /// it (a heading zoomed far in) draws in one of its own, let go after.
 const KEPT_CANVAS: usize = 256;
 
 /// `key`'s glyph through Core Text, as macOS draws its own text; none for a
-/// colour face's (emoji: swash draws their bitmaps and layers) or an inline
-/// box's (it draws nothing), or where Core Text can't read the face.
+/// colour face's (Apple Color Emoji's are `emoji_image`'s, other faces'
+/// swash's bitmaps and layers) or an inline box's (it draws nothing), or
+/// where Core Text can't read the face.
 pub(crate) fn glyph_image(fonts: &mut FontSystem, key: CacheKey) -> Option<SwashImage> {
     if key.flags.contains(CacheKeyFlags::INLINE_BOX) {
         return None;
     }
     // A colour face's glyphs are swash's: Core Text's here are coverage alone.
     let face = fonts.get_font(key.font_id, key.font_weight)?;
-    if face.is_color() {
+    if face.is_color() || swash_bold(&face, key) {
         return None;
     }
     draw(fonts, &face, key)
+}
+
+/// Whether `key`'s glyph is synthetic bold (`CacheKeyFlags::FAKE_BOLD`),
+/// which swash draws from its outline grown by Skia's stroke, as Chrome
+/// draws it from the stroked path (Skia's `fGenerateImageFromPath`), not
+/// through Core Graphics; unless only Core Text can read the face's shapes.
+fn swash_bold(face: &cosmic_text::Font, key: CacheKey) -> bool {
+    key.flags.contains(CacheKeyFlags::FAKE_BOLD) && !face.needs_platform_outlines()
 }
 
 /// Whether macOS thickens text as its font smoothing does: unless the user
@@ -294,6 +355,16 @@ pub(crate) fn font_smoothing_allowed() -> bool {
     })
 }
 
+/// For tests, on this thread: faces read without trying the first of their
+/// bytes (`on`), as before, and the faces read so far let go; and how many
+/// faces were read as the first of their bytes.
+#[doc(hidden)]
+pub fn read_faces_whole(on: bool) -> usize {
+    WHOLE.set(on);
+    CACHE.with_borrow_mut(|cache| *cache = Cache::default());
+    FIRST_FACES.get()
+}
+
 /// `key`'s glyph through Core Text whatever its face; for tests to set
 /// against swash's.
 #[doc(hidden)]
@@ -304,8 +375,8 @@ pub fn core_text_glyph(fonts: &mut FontSystem, key: CacheKey) -> Option<SwashIma
 
 /// The descriptor of face `id`, found by its PostScript name: the system's
 /// face of that name (macOS's own fonts, PingFang among them, are Core
-/// Text's already), else one of its file's faces, else one of the faces Core
-/// Text reads from its data. (Core Text reads no face from PingFang's data,
+/// Text's already), else the first face of its bytes, else one of its file's
+/// faces, else one of the faces Core Text reads from its data. (Core Text reads no face from PingFang's data,
 /// though it does from its file.)
 fn descriptor(fonts: &mut FontSystem, id: cosmic_text::fontdb::ID) -> Option<Owned> {
     let font = fonts.get_font(id, cosmic_text::fontdb::Weight::NORMAL)?;
@@ -341,6 +412,18 @@ fn descriptor(fonts: &mut FontSystem, id: cosmic_text::fontdb::ID) -> Option<Own
                 return Some(Owned(CFRetain(by_name.0)));
             }
         }
+        // The first face of its bytes, if it is this one: a file is
+        // otherwise read whole below, each of its faces a descriptor, and
+        // the system's SFNS.ttf holds 369 (its named instances), 5 ms on an
+        // M5 in every app's first frame, where its first is the face asked
+        // for (`.SFNS-Regular`): 0.1 ms, its glyphs the same.
+        if !WHOLE.get()
+            && let Some(first) = first_face(&font)
+            && named(first.0, &name)
+        {
+            FIRST_FACES.set(FIRST_FACES.get() + 1);
+            return Some(first);
+        }
         let all = match path.as_deref().and_then(|path| path.to_str()) {
             Some(path) => CTFontManagerCreateFontDescriptorsFromURL(
                 Owned(CFURLCreateFromFileSystemRepresentation(
@@ -369,6 +452,59 @@ fn descriptor(fonts: &mut FontSystem, id: cosmic_text::fontdb::ID) -> Option<Own
             .map(|i| CFArrayGetValueAtIndex(all.0, i))
             .find(|candidate| named(*candidate, &name))
             .map(|found| Owned(CFRetain(found)))
+    }
+}
+
+/// The descriptor of the first face Core Text reads from `font`'s bytes,
+/// read where they are: they stay while Core Text holds them (its data's
+/// deallocator holds `font`).
+fn first_face(font: &Arc<cosmic_text::Font>) -> Option<Owned> {
+    extern "C" fn keep(_: *mut c_void, _: *mut c_void) {}
+    extern "C" fn release(info: *const c_void) {
+        // SAFETY: `info` is the `Box` `first_face` leaked, released once, as
+        // its allocator goes.
+        drop(unsafe { Box::from_raw(info.cast_mut().cast::<Arc<cosmic_text::Font>>()) });
+    }
+    // Let go on whichever thread Core Text lets go of the data on.
+    const _: fn() = || {
+        fn sent<T: Send + Sync>() {}
+        sent::<Arc<cosmic_text::Font>>();
+    };
+    let data = font.data();
+    let held = Box::into_raw(Box::new(font.clone()));
+    let mut context = AllocatorContext {
+        version: 0,
+        info: held.cast(),
+        retain: None,
+        release: Some(release),
+        copy_description: None,
+        allocate: None,
+        reallocate: None,
+        deallocate: Some(keep),
+        preferred_size: None,
+    };
+    // SAFETY: the allocator takes `held` (dropped by `release` as it goes),
+    // and the data, which keeps the allocator, reads `font`'s bytes, alive
+    // while `held` is. What is made is owned.
+    unsafe {
+        let allocator = CFAllocatorCreate(std::ptr::null(), &raw mut context);
+        if allocator.is_null() {
+            drop(Box::from_raw(held));
+            return None;
+        }
+        let allocator = Owned(allocator);
+        let bytes = CFDataCreateWithBytesNoCopy(
+            std::ptr::null(),
+            data.as_ptr(),
+            data.len() as isize,
+            allocator.0,
+        );
+        if bytes.is_null() {
+            return None;
+        }
+        let bytes = Owned(bytes);
+        let first = CTFontManagerCreateFontDescriptorFromData(bytes.0);
+        (!first.is_null()).then(|| Owned(first))
     }
 }
 
@@ -491,7 +627,75 @@ fn draw(
     key: CacheKey,
 ) -> Option<SwashImage> {
     let font = CACHE.with_borrow_mut(|cache| font_for(cache, fonts, face, key))?;
-    CANVAS.with_borrow_mut(|kept| draw_on(font, key, kept))
+    CANVAS.with_borrow_mut(|kept| draw_on(font, key, kept, false))
+}
+
+/// An Apple Color Emoji glyph of `key`'s through Core Text, in colour, as
+/// Chrome's Skia draws one on macOS: from the face at the key's size with no
+/// optical size, so Core Text sets it larger below 25 pixels (as it is
+/// advanced, `FontSystem::emoji_size`), and from its own strike, placed at
+/// the pen's subpixel offset within bounds rounded out a pixel. None for
+/// other faces' glyphs (swash's).
+pub(crate) fn emoji_image(fonts: &mut FontSystem, key: CacheKey) -> Option<SwashImage> {
+    if key.flags.contains(CacheKeyFlags::INLINE_BOX) {
+        return None;
+    }
+    let face = fonts.get_font(key.font_id, key.font_weight)?;
+    if !face.is_apple_emoji() {
+        return None;
+    }
+    let font = CACHE.with_borrow_mut(|cache| emoji_font_for(cache, fonts, &face, key))?;
+    COLOR_CANVAS.with_borrow_mut(|kept| draw_on(font, key, kept, true))
+}
+
+/// `font_for`'s font with no optical size (`emoji_image`), kept beside it.
+fn emoji_font_for(
+    cache: &mut Cache,
+    fonts: &mut FontSystem,
+    face: &Arc<cosmic_text::Font>,
+    key: CacheKey,
+) -> Option<CFTypeRef> {
+    let slot = (
+        key.font_id,
+        key.font_size_bits,
+        false,
+        key.font_weight.0,
+        UNSIZED,
+    );
+    if let Some(font) = cache.fonts.get(&slot) {
+        return Some(font.0);
+    }
+    let sized = font_for(cache, fonts, face, key)?;
+    let size = f64::from(f32::from_bits(key.font_size_bits));
+    let font = crate::core_text_fallback::without_optical_size(sized, size)?;
+    if cache.fonts.len() >= FONTS {
+        cache.fonts.clear();
+        cache.last = None;
+    }
+    cache.fonts.insert(slot, Owned(font));
+    Some(font)
+}
+/// A font slot's optical size for one with none (`emoji_font_for`): no face
+/// has an optical size so large.
+const UNSIZED: u16 = u16::MAX;
+
+/// `key`'s glyph drawn through `matrix` from `offset` (`draw_transformed_on`),
+/// where Core Text draws it (`glyph_image` says where).
+pub(crate) fn glyph_image_transformed(
+    fonts: &mut FontSystem,
+    key: CacheKey,
+    matrix: [f32; 4],
+    offset: (f32, f32),
+) -> Option<SwashImage> {
+    if key.flags.contains(CacheKeyFlags::INLINE_BOX) {
+        return None;
+    }
+    let face = fonts.get_font(key.font_id, key.font_weight)?;
+    if face.is_color() {
+        return None;
+    }
+    let font = CACHE.with_borrow_mut(|cache| font_for(cache, fonts, &face, key))?;
+    CANVAS.with_borrow_mut(|kept| draw_transformed_on(font, key, matrix, offset, kept))
 }
 
 /// The glyphs of `keys` that Core Text draws, in `drawn` by index (none
@@ -512,7 +716,7 @@ pub(crate) fn glyph_images(
                     return None;
                 }
                 let face = fonts.get_font(key.font_id, key.font_weight)?;
-                if face.is_color() {
+                if face.is_color() || swash_bold(&face, key) {
                     return None;
                 }
                 font_for(cache, fonts, &face, key)
@@ -565,7 +769,7 @@ impl Job {
             // SAFETY: `i` is below `len`, and this run's alone.
             unsafe {
                 if let Some(font) = *self.found.add(i) {
-                    *self.drawn.add(i) = draw_on(font, *self.keys.add(i), kept);
+                    *self.drawn.add(i) = draw_on(font, *self.keys.add(i), kept, false);
                 }
             }
         }
@@ -581,8 +785,13 @@ extern "C" fn draw_run(job: *mut c_void, index: usize) {
 }
 
 /// `key`'s glyph in `font`, drawn on `kept` (grown to fit it, or a canvas of
-/// its own past `KEPT_CANVAS`).
-fn draw_on(font: CFTypeRef, key: CacheKey, kept: &mut Option<Canvas>) -> Option<SwashImage> {
+/// its own past `KEPT_CANVAS`): its coverage, or in `color`.
+fn draw_on(
+    font: CFTypeRef,
+    key: CacheKey,
+    kept: &mut Option<Canvas>,
+    color: bool,
+) -> Option<SwashImage> {
     let glyph = key.glyph_id;
     let (dx, dy) = match key.flags.contains(CacheKeyFlags::PIXEL_FONT) {
         true => (key.x_bin.as_float().round(), key.y_bin.as_float().round()),
@@ -601,17 +810,113 @@ fn draw_on(font: CFTypeRef, key: CacheKey, kept: &mut Option<Canvas>) -> Option<
     let right = (rect.origin.x + rect.size.width + dx).ceil() as i32 + 1;
     let bottom = (rect.origin.y + dy).floor() as i32 - 1;
     let top = (rect.origin.y + rect.size.height + dy).ceil() as i32 + 1;
+    drawn((left, right, bottom, top), kept, color, |context| {
+        // SAFETY: the canvas's context, cleared where it draws.
+        unsafe {
+            smoothed(context, key, color);
+            // The pen where its offset puts it, from the box's corner.
+            let at = CGPoint {
+                x: dx - f64::from(left),
+                y: dy - f64::from(bottom),
+            };
+            CTFontDrawGlyphs(font, &glyph, &at, 1, context);
+        }
+    })
+}
+/// `key`'s glyph in `font` drawn through `matrix` (a, b, c, d: the window's
+/// device space, y down) from its quarter-pixel `offset`, on `kept`, as
+/// `draw_on` draws it upright: Chrome draws a turned text's glyphs through
+/// Core Text with the turn (Skia's `SkScalerContext_Mac`), smoothed as
+/// upright ones are, not as outlines filled flat.
+fn draw_transformed_on(
+    font: CFTypeRef,
+    key: CacheKey,
+    matrix: [f32; 4],
+    (dx, dy): (f32, f32),
+    kept: &mut Option<Canvas>,
+) -> Option<SwashImage> {
+    let glyph = key.glyph_id;
+    let mut rect = CGRect::default();
+    // SAFETY: one glyph, one rect.
+    unsafe { CTFontGetBoundingRectsForGlyphs(font, HORIZONTAL, &glyph, &mut rect, 1) };
+    if rect.size.width <= 0. || rect.size.height <= 0. {
+        return None;
+    }
+    // y up, as Core Graphics draws: the map flipped, its offset too.
+    let [a, b, c, d] = matrix.map(f64::from);
+    let (b, c, tx, ty) = (-b, -c, f64::from(dx), -f64::from(dy));
+    let (x0, y0) = (rect.origin.x, rect.origin.y);
+    let (x1, y1) = (x0 + rect.size.width, y0 + rect.size.height);
+    let corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+        .map(|(x, y)| (a * x + c * y + tx, b * x + d * y + ty));
+    let most = |f: fn(f64, f64) -> f64, pick: fn(&(f64, f64)) -> f64| {
+        corners.iter().map(pick).reduce(f).unwrap_or_default()
+    };
+    // Whole pixels round its turned box, a pixel of room each side.
+    let left = most(f64::min, |p| p.0).floor() as i32 - 1;
+    let right = most(f64::max, |p| p.0).ceil() as i32 + 1;
+    let bottom = most(f64::min, |p| p.1).floor() as i32 - 1;
+    let top = most(f64::max, |p| p.1).ceil() as i32 + 1;
+    drawn((left, right, bottom, top), kept, false, |context| {
+        // SAFETY: the canvas's context, cleared where it draws; its state
+        // as it was after.
+        unsafe {
+            smoothed(context, key, false);
+            CGContextSaveGState(context);
+            CGContextConcatCTM(
+                context,
+                CGAffineTransform {
+                    a,
+                    b,
+                    c,
+                    d,
+                    tx: tx - f64::from(left),
+                    ty: ty - f64::from(bottom),
+                },
+            );
+            CTFontDrawGlyphs(font, &glyph, &CGPoint::default(), 1, context);
+            CGContextRestoreGState(context);
+        }
+    })
+}
+/// Font smoothing thickens strokes, the more the lighter the fill, as
+/// macOS's own text is thickened by its colour's (four steps, plus one:
+/// `text::smoothing`; 0 not smoothed). An alpha-only context keeps only the
+/// coverage, so the fill colour says how much. A `color` glyph is its own
+/// colours, unsmoothed (Skia's `Offscreen::getCG`).
+///
+/// # Safety
+/// `context` is a canvas's.
+unsafe fn smoothed(context: CFTypeRef, key: CacheKey, color: bool) {
+    let smoothing = (key.flags & CacheKeyFlags::SMOOTHING).bits() >> 6;
+    // SAFETY: as the caller says.
+    unsafe {
+        CGContextSetShouldSmoothFonts(context, smoothing > 0 && !color);
+        let level = smoothing.saturating_sub(1).min(4);
+        CGContextSetGrayFillColor(context, f64::from(level) * 0.25, 1.);
+    }
+}
+/// A glyph's image from what `paint` draws on a canvas (`kept`, grown to
+/// fit, or one of its own past `KEPT_CANVAS`) in the box `left`, `right`,
+/// `bottom`, `top` (whole pixels, y up), cut to its ink: its coverage, or
+/// in `color` (straight RGBA).
+fn drawn(
+    (left, right, bottom, top): (i32, i32, i32, i32),
+    kept: &mut Option<Canvas>,
+    color: bool,
+    paint: impl FnOnce(CFTypeRef),
+) -> Option<SwashImage> {
     let (width, height) = ((right - left) as u32, (top - bottom) as u32);
     let (w, h) = (width as usize, height as usize);
     let data = {
         let mut own = None;
         let canvas = if w > KEPT_CANVAS || h > KEPT_CANVAS {
-            own.insert(Canvas::at_least(w, h)?)
+            own.insert(Canvas::at_least(w, h, color)?)
         } else {
             if kept.as_ref().is_none_or(|c| c.width < w || c.height < h) {
                 let (was_w, was_h) = kept.as_ref().map_or((0, 0), |c| (c.width, c.height));
                 *kept = None;
-                *kept = Some(Canvas::at_least(w.max(was_w), h.max(was_h))?);
+                *kept = Some(Canvas::at_least(w.max(was_w), h.max(was_h), color)?);
             }
             kept.as_mut()?
         };
@@ -627,33 +932,22 @@ fn draw_on(font: CFTypeRef, key: CacheKey, kept: &mut Option<Canvas>) -> Option<
                 },
             };
             CGContextClearRect(context, corner);
-            // Font smoothing thickens strokes, the more the lighter the
-            // fill, as macOS's own text is thickened by its colour's (four
-            // steps, plus one: `text::smoothing`; 0 not smoothed). An
-            // alpha-only context keeps only the coverage, so the fill
-            // colour says how much.
-            let smoothing = (key.flags & CacheKeyFlags::SMOOTHING).bits() >> 6;
-            CGContextSetShouldSmoothFonts(context, smoothing > 0);
-            let level = smoothing.saturating_sub(1).min(4);
-            CGContextSetGrayFillColor(context, f64::from(level) * 0.25, 1.);
-            // The pen where its offset puts it, from the box's corner.
-            let at = CGPoint {
-                x: dx - f64::from(left),
-                y: dy - f64::from(bottom),
-            };
-            CTFontDrawGlyphs(font, &glyph, &at, 1, context);
         }
+        paint(context);
         // Its rows, top first: the corner's are the canvas's last `h`,
         // cut to its ink (the room left for antialiasing and smoothing
         // took a third more of the atlas than swash's glyphs).
+        let depth = canvas.depth;
         let row = |y: usize| {
-            let start = (canvas.height - h + y) * canvas.width;
-            &canvas.pixels[start..start + w]
+            let start = (canvas.height - h + y) * canvas.width * depth;
+            &canvas.pixels[start..start + w * depth]
         };
+        // A pixel's alpha: its byte, or a colour one's last.
+        let alphas = |y: usize| row(y).iter().skip(depth - 1).step_by(depth);
         let (mut x0, mut x1, mut y0, mut y1) = (w, 0, h, 0);
         for y in 0..h {
-            if let Some(first) = row(y).iter().position(|&a| a != 0) {
-                let last = row(y).iter().rposition(|&a| a != 0).unwrap_or(first);
+            if let Some(first) = alphas(y).position(|&a| a != 0) {
+                let last = alphas(y).rposition(|&a| a != 0).unwrap_or(first);
                 (x0, x1) = (x0.min(first), x1.max(last + 1));
                 (y0, y1) = (y0.min(y), y + 1);
             }
@@ -661,15 +955,31 @@ fn draw_on(font: CFTypeRef, key: CacheKey, kept: &mut Option<Canvas>) -> Option<
         if y1 == 0 {
             return None;
         }
-        let mut data = Vec::with_capacity((x1 - x0) * (y1 - y0));
+        let mut data = Vec::with_capacity((x1 - x0) * (y1 - y0) * depth);
         for y in y0..y1 {
-            data.extend_from_slice(&row(y)[x0..x1]);
+            let pixels = &row(y)[x0 * depth..x1 * depth];
+            match color {
+                false => data.extend_from_slice(pixels),
+                // Straight RGBA, as swash gives a colour glyph.
+                true => data.extend(pixels.as_chunks::<4>().0.iter().flat_map(|&[b, g, r, a]| {
+                    let straight = |c: u8| match a {
+                        0 => 0,
+                        a => {
+                            ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8
+                        }
+                    };
+                    [straight(r), straight(g), straight(b), a]
+                })),
+            }
         }
         Some((data, x0, y0, x1 - x0, y1 - y0))
     }?;
     let (data, x0, y0, w, h) = data;
     let mut image = SwashImage::new();
-    image.content = SwashContent::Mask;
+    image.content = match color {
+        true => SwashContent::Color,
+        false => SwashContent::Mask,
+    };
     image.placement = Placement {
         left: left + x0 as i32,
         top: top - y0 as i32,

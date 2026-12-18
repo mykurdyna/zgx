@@ -1,304 +1,353 @@
-//! Glyphs drawn by DirectWrite (Windows), as the system draws its own text,
-//! Chromium its pages' and GPUI (`gpui_windows::direct_write`) its views':
-//! each glyph's outline at the size and quarter-pixel offset its cache key
-//! names, in the rendering mode the face recommends (Segoe UI's hinting,
-//! symmetric smoothing for faces without any), as a coverage mask for the
-//! atlas. Its coverage is the plain coverage DirectWrite's own blending
-//! starts from; `draw.wgsl` corrects it for the text's colour with the
-//! system's gamma and contrast (`Params`), as Direct2D does. With ClearType
-//! on, the mask is ClearType's: red, green and blue coverage apart.
-//!
-//! Faces with colour glyphs (COLR, CBDT, sbix, SVG) stay swash's, whose
-//! colour outlines the atlas takes as they are.
+//! Glyphs drawn by DirectWrite (Windows), as Chrome draws them there, for
+//! every face but a colour one's (`Font::is_color`), a pixel font's and one
+//! DirectWrite can't read, whose glyphs are swash's (`text::glyph_image`).
+//! Asked as Skia's DirectWrite scaler asks (`SkScalerContext_DW`) for
+//! greyscale text where Chrome turns LCD text off (`--disable-lcd-text`, a
+//! layer that can't take it): ClearType coverage (`DWRITE_TEXTURE_CLEARTYPE_3x1`)
+//! averaged over each pixel's three subpixels (`kGenA8FromLCD`), with
+//! DirectWrite's grid fitting on, as Chrome's medium hinting has it,
+//! symmetric or not as the face's `gasp` table says, at the cache key's size
+//! and subpixel offset. swash's coverage of the same outline differed from
+//! Chrome's by more than 2 levels in nine pixels of ten along a stem's
+//! edges, and DirectWrite's greyscale texture (some 40 levels) as much. The glyph comes out as swash's
+//! would: an alpha mask placed from the pen position, for the atlas to take
+//! like any other; Chrome's contrast is given it after
+//! (`text::chrome_contrast`), as Skia gives it DirectWrite's.
 use cosmic_text::{CacheKey, CacheKeyFlags, FontSystem, Placement, SwashContent, SwashImage};
-use std::{cell::RefCell, collections::HashMap};
-use windows::Win32::Graphics::DirectWrite::*;
-use windows::core::Interface;
+use rustc_hash::FxHashMap;
+use std::{
+    cell::RefCell,
+    sync::{Arc, Weak},
+};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_AXIS_TAG, DWRITE_FONT_AXIS_VALUE,
+    DWRITE_FONT_SIMULATIONS_NONE, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
+    DWRITE_GRID_FIT_MODE_DISABLED, DWRITE_GRID_FIT_MODE_ENABLED, DWRITE_MATRIX,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_RENDERING_MODE, DWRITE_RENDERING_MODE_NATURAL,
+    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    DWRITE_TEXTURE_CLEARTYPE_3x1, DWriteCreateFactory, IDWriteFactory, IDWriteFactory2,
+    IDWriteFactory6, IDWriteFontFace, IDWriteFontFace5, IDWriteFontFile, IDWriteFontResource,
+    IDWriteInMemoryFontFileLoader,
+};
+use windows::core::{HSTRING, Interface};
 
-/// The factory and the loader its in-memory font files come from.
-struct Writer {
+/// DirectWrite font faces kept, by face, weight and optical size: a zoom or
+/// an animated weight gives enough to clear it now and then.
+const FACES: usize = 64;
+
+/// DirectWrite's factory, and the loader of faces read from bytes (an
+/// app's own fonts).
+struct Factory {
     factory: IDWriteFactory6,
+    analysis: IDWriteFactory2,
     loader: IDWriteInMemoryFontFileLoader,
 }
 
-/// A face at one weight and optical size.
-type FaceKey = (cosmic_text::fontdb::ID, u16, u16, bool);
-
-/// A font's resource and what Skia's choice of rendering mode reads of it
-/// (`TextLook::Chromium`).
-#[derive(Clone)]
-struct Source {
+/// A face as DirectWrite reads it, with what Skia chooses its drawing by.
+struct Read {
     resource: IDWriteFontResource,
-    /// Its `gasp` ranges (largest ppem, behaviour), version 1 or later.
-    gasp: Option<Vec<(u16, u16)>>,
-    /// Whether it has TrueType bytecode (`maxp.maxSizeOfInstructions`).
+    /// Its `gasp` table's version and ranges (each its largest size, in
+    /// pixels, and its flags), if it has one Skia reads.
+    gasp: Option<(u16, Vec<(u16, u16)>)>,
+    /// Whether it carries TrueType instructions (`maxp`'s
+    /// `maxSizeOfInstructions`), as Skia's `is_hinted` asks.
     hinted: bool,
+    /// Whether it has a weight axis and an optical size axis.
+    wght: bool,
+    opsz: bool,
 }
 
 #[derive(Default)]
 struct Cache {
-    /// Each face's font resource (None: DirectWrite can't read it).
-    resources: HashMap<cosmic_text::fontdb::ID, Option<Source>>,
-    /// Faces made from them at a weight, optical size and slant.
-    faces: HashMap<FaceKey, Option<(IDWriteFontFace5, Source)>>,
+    factory: Option<Option<Factory>>,
+    /// Each face read (none: DirectWrite can't read it), with the font it
+    /// was read from: an id is one database's, and another's (a second
+    /// window's, a replaced face's) can be the same.
+    faces: FxHashMap<cosmic_text::fontdb::ID, (Weak<cosmic_text::Font>, Option<Read>)>,
+    /// Font faces made from them, by face, weight and optical size.
+    instances: FxHashMap<(cosmic_text::fontdb::ID, u16, u16), IDWriteFontFace>,
 }
-
 thread_local! {
-    static WRITER: Option<Writer> = writer();
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
 }
 
-fn writer() -> Option<Writer> {
-    // SAFETY: the factory and loader are COM objects owned here; the
-    // loader is registered once with the factory that made it.
-    unsafe {
-        let factory: IDWriteFactory6 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-        let loader = factory.CreateInMemoryFontFileLoader().ok()?;
-        factory.RegisterFontFileLoader(&loader).ok()?;
-        Some(Writer { factory, loader })
-    }
+/// The faces kept between glyphs let go, for an app at rest. The factory
+/// stays.
+pub(crate) fn rest() {
+    CACHE.with_borrow_mut(|cache| {
+        cache.faces.clear();
+        cache.instances.clear();
+    });
 }
 
-/// Whether the system draws glyphs here: a DirectWrite factory came up.
-pub fn available() -> bool {
-    WRITER.with(Option::is_some)
-}
-
-/// How the system blends text, from `IDWriteRenderingParams1` (the ClearType
-/// Text Tuner's choices) and the font smoothing setting: what the
-/// renderer's blending needs (`draw.wgsl`'s `dwrite`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Params {
-    /// Text gamma: 1.8 unless tuned.
-    pub gamma: f32,
-    /// Enhanced contrast of grayscale text: 1.0 unless tuned.
-    pub grayscale_contrast: f32,
-    /// Enhanced contrast of ClearType text: 0.5 unless tuned.
-    pub cleartype_contrast: f32,
-    /// Whether glyphs are ClearType's (subpixel coverage, red green blue):
-    /// font smoothing set to ClearType, at a level above zero, on a
-    /// screen whose subpixels are in rows.
-    pub cleartype: bool,
-    /// Whether the screen's subpixels run blue green red.
-    pub bgr: bool,
-}
-
-/// The system's text blending (`Params`), read once.
-pub fn params() -> Option<Params> {
-    thread_local! {
-        static PARAMS: Option<Params> = read_params();
-    }
-    PARAMS.with(|params| *params)
-}
-
-fn read_params() -> Option<Params> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        FE_FONTSMOOTHINGCLEARTYPE, SPI_GETFONTSMOOTHINGTYPE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-        SystemParametersInfoW,
-    };
-    WRITER.with(|writer| {
-        let writer = writer.as_ref()?;
-        // SAFETY: the parameters are a COM object owned here; the
-        // smoothing type is written into a local.
-        unsafe {
-            let params: IDWriteRenderingParams1 =
-                writer.factory.CreateRenderingParams().ok()?.cast().ok()?;
-            let mut smoothing = 0u32;
-            let read = SystemParametersInfoW(
-                SPI_GETFONTSMOOTHINGTYPE,
-                0,
-                Some(std::ptr::from_mut(&mut smoothing).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            );
-            let geometry = params.GetPixelGeometry();
-            Some(Params {
-                gamma: params.GetGamma(),
-                grayscale_contrast: params.GetGrayscaleEnhancedContrast(),
-                cleartype_contrast: params.GetEnhancedContrast(),
-                cleartype: (read.is_err() || smoothing == FE_FONTSMOOTHINGCLEARTYPE)
-                    && params.GetClearTypeLevel() > 0.
-                    && geometry != DWRITE_PIXEL_GEOMETRY_FLAT,
-                bgr: geometry == DWRITE_PIXEL_GEOMETRY_BGR,
-            })
-        }
-    })
-}
-
-/// Whether face `font` has colour glyphs, which swash draws.
-fn colour(font: &cosmic_text::Font) -> bool {
-    let face = font.as_swash();
-    [*b"COLR", *b"CBDT", *b"sbix", *b"SVG "]
-        .into_iter()
-        .any(|tag| face.table(u32::from_be_bytes(tag)).is_some())
-}
-
-/// `key`'s glyph through DirectWrite: None for a colour face, or where
-/// DirectWrite can't read the face or draw the glyph (swash draws it then).
+/// `key`'s glyph through DirectWrite, as Chrome draws Windows text; none for
+/// a colour face's (emoji: swash draws their bitmaps and layers), a pixel
+/// font's, an inline box's (it draws nothing), or where DirectWrite can't
+/// read the face or draws nothing of the glyph.
 pub(crate) fn glyph_image(fonts: &mut FontSystem, key: CacheKey) -> Option<SwashImage> {
-    if key.flags.contains(CacheKeyFlags::PIXEL_FONT) {
+    if key
+        .flags
+        .intersects(CacheKeyFlags::INLINE_BOX | CacheKeyFlags::PIXEL_FONT)
+    {
         return None;
     }
-    let font = fonts.get_font(key.font_id, key.font_weight)?;
-    if colour(&font) {
+    let face = fonts.get_font(key.font_id, key.font_weight)?;
+    if face.is_color() {
         return None;
     }
-    let (face, source) = WRITER.with(|writer| {
-        let writer = writer.as_ref()?;
-        CACHE.with(|cache| face_for(&mut cache.borrow_mut(), writer, fonts, key))
-    })?;
-    WRITER.with(|writer| draw(writer.as_ref()?, &face, &source, key))
+    CACHE.with_borrow_mut(|cache| draw(cache, fonts, key, None))
 }
 
-fn face_for(
-    cache: &mut Cache,
-    writer: &Writer,
+/// `key`'s glyph through `matrix` (`[a, b, c, d]`, y down: a point at x, y
+/// lands at a·x + c·y, b·x + d·y) from `offset` pixels (y down), as Chrome
+/// draws turned text on Windows: Skia's DirectWrite scaler takes the
+/// matrix's vertical scale into the em size (`computeMatrices`,
+/// `kVertical`), chooses its rendering as for upright text at that size,
+/// and gives DirectWrite the rest of the matrix (`fXform`). None where
+/// `glyph_image` gives none, or for a matrix that flattens the glyph.
+pub(crate) fn glyph_image_transformed(
     fonts: &mut FontSystem,
     key: CacheKey,
-) -> Option<(IDWriteFontFace5, Source)> {
-    let italic = key.flags.contains(CacheKeyFlags::FAKE_ITALIC);
-    let slot = (key.font_id, key.font_weight.0, key.font_optical, italic);
-    if let Some(face) = cache.faces.get(&slot) {
-        return face.clone();
+    matrix: [f32; 4],
+    offset: (f32, f32),
+) -> Option<SwashImage> {
+    if key
+        .flags
+        .intersects(CacheKeyFlags::INLINE_BOX | CacheKeyFlags::PIXEL_FONT)
+    {
+        return None;
     }
-    let resource = match cache.resources.get(&key.font_id) {
-        Some(resource) => resource.clone(),
-        None => {
-            let made = resource_for(writer, fonts, key.font_id);
-            cache.resources.insert(key.font_id, made.clone());
-            made
-        }
-    };
-    let face = resource.and_then(|source| {
-        let resource = &source.resource;
-        // SAFETY: the resource is owned here; the axis values outlive the call.
-        let face = unsafe {
-            let count = resource.GetFontAxisCount() as usize;
-            let mut axes = vec![DWRITE_FONT_AXIS_VALUE::default(); count];
-            if count > 0 {
-                resource.GetDefaultFontAxisValues(&mut axes).ok()?;
-            }
-            for axis in &mut axes {
-                if axis.axisTag == DWRITE_FONT_AXIS_TAG_WEIGHT {
-                    axis.value = f32::from(key.font_weight.0);
-                } else if axis.axisTag == DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE && key.font_optical > 0
-                {
-                    axis.value = f32::from(key.font_optical);
-                }
-            }
-            let simulations = if italic {
-                DWRITE_FONT_SIMULATIONS_OBLIQUE
-            } else {
-                DWRITE_FONT_SIMULATIONS_NONE
-            };
-            resource.CreateFontFace(simulations, &axes).ok()
-        };
-        face.map(|face| (face, source.clone()))
-    });
-    cache.faces.insert(slot, face.clone());
-    face
+    let face = fonts.get_font(key.font_id, key.font_weight)?;
+    if face.is_color() {
+        return None;
+    }
+    CACHE.with_borrow_mut(|cache| draw(cache, fonts, key, Some((matrix, offset))))
 }
 
-/// Face `id`'s font resource, from its bytes (copied by DirectWrite), with
-/// its `gasp` ranges and whether it is hinted.
-fn resource_for(
-    writer: &Writer,
-    fonts: &mut FontSystem,
-    id: cosmic_text::fontdb::ID,
-) -> Option<Source> {
-    let index = fonts.db().face(id)?.index;
-    let font = fonts.get_font(id, cosmic_text::fontdb::Weight::NORMAL)?;
-    let data = font.data();
-    let (gasp, hinted) = (gasp(&font), hinted(&font));
-    // SAFETY: with no owner object, DirectWrite copies the bytes before
-    // returning, so they need not outlive the call.
+/// `key`'s glyph through DirectWrite whatever its face; for tests to set
+/// against swash's.
+#[doc(hidden)]
+pub fn direct_write_glyph(fonts: &mut FontSystem, key: CacheKey) -> Option<SwashImage> {
+    CACHE.with_borrow_mut(|cache| draw(cache, fonts, key, None))
+}
+
+fn factory() -> Option<Factory> {
+    // SAFETY: plain COM calls; each interface made is owned.
     unsafe {
-        let file = writer
-            .loader
-            .CreateInMemoryFontFileReference(
-                &writer.factory,
-                data.as_ptr().cast(),
-                u32::try_from(data.len()).ok()?,
-                None,
-            )
-            .ok()?;
-        let resource = writer.factory.CreateFontResource(&file, index).ok()?;
-        Some(Source {
-            resource,
-            gasp,
-            hinted,
+        let factory: IDWriteFactory6 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+        let analysis: IDWriteFactory2 = factory.cast().ok()?;
+        let loader = factory.CreateInMemoryFontFileLoader().ok()?;
+        factory.RegisterFontFileLoader(&loader).ok()?;
+        Some(Factory {
+            factory,
+            analysis,
+            loader,
         })
     }
 }
 
-/// `font`'s `gasp` ranges, version 1 or later.
-fn gasp(font: &cosmic_text::Font) -> Option<Vec<(u16, u16)>> {
-    let table = font.as_swash().table(u32::from_be_bytes(*b"gasp"))?;
-    let at = |i: usize| {
-        table
-            .get(i..i + 2)
+/// Face `id` as DirectWrite reads it: from its file where it has one (the
+/// system's fonts), else from its bytes.
+fn read(factory: &Factory, fonts: &mut FontSystem, id: cosmic_text::fontdb::ID) -> Option<Read> {
+    let font = fonts.get_font(id, cosmic_text::fontdb::Weight::NORMAL)?;
+    let face = fonts.db().face(id)?;
+    let index = face.index;
+    let path = match &face.source {
+        cosmic_text::fontdb::Source::File(path)
+        | cosmic_text::fontdb::Source::SharedFile(path, _) => Some(path.clone()),
+        cosmic_text::fontdb::Source::Binary(_) => None,
+    };
+    // SAFETY: plain COM calls; the bytes passed are copied by the loader
+    // (no owner given) before it returns.
+    let resource = unsafe {
+        let base: &IDWriteFactory = &factory.factory;
+        let file: IDWriteFontFile = match &path {
+            Some(path) => factory
+                .factory
+                .CreateFontFileReference(&HSTRING::from(path.as_os_str()), None)
+                .ok()?,
+            None => {
+                let data = font.data();
+                factory
+                    .loader
+                    .CreateInMemoryFontFileReference(
+                        base,
+                        data.as_ptr().cast(),
+                        u32::try_from(data.len()).ok()?,
+                        None,
+                    )
+                    .ok()?
+            }
+        };
+        factory.factory.CreateFontResource(&file, index).ok()?
+    };
+    let swash = font.as_swash();
+    let table = |tag: &[u8; 4]| swash.table(u32::from_be_bytes(*tag));
+    let be16 = |data: &[u8], at: usize| {
+        data.get(at..at + 2)
             .map(|b| u16::from_be_bytes([b[0], b[1]]))
     };
-    if at(0)? < 1 {
+    // As Skia reads them (`get_gasp_range`, `is_hinted`).
+    let gasp = table(b"gasp").and_then(|data| {
+        let version = be16(data, 0)?;
+        let count = usize::from(be16(data, 2)?);
+        if version > 1 || count > 1024 {
+            return None;
+        }
+        let ranges = (0..count)
+            .map(|i| Some((be16(data, 4 + i * 4)?, be16(data, 6 + i * 4)?)))
+            .collect::<Option<Vec<_>>>()?;
+        Some((version, ranges))
+    });
+    let hinted = table(b"maxp").is_some_and(|data| {
+        data.get(0..4) == Some(&[0, 1, 0, 0][..]) && be16(data, 26).is_some_and(|n| n != 0)
+    });
+    let axis = |tag: &[u8; 4]| {
+        swash
+            .variations()
+            .find_by_tag(u32::from_be_bytes(*tag))
+            .is_some()
+    };
+    Some(Read {
+        resource,
+        gasp,
+        hinted,
+        wght: axis(b"wght"),
+        opsz: axis(b"opsz"),
+    })
+}
+
+/// How Skia's DirectWrite scaler draws a face at `size` pixels: its
+/// rendering mode and the size it draws at. A `gasp` table of version 1
+/// says whether smoothing is symmetric; without one, a face above 20 pixels
+/// or with no instructions is symmetric, and a hinted one below is drawn
+/// at its rounded size, unsymmetric, as GDI's ClearType drew it. (Skia's
+/// bitmap strikes, for faces with embedded bitmaps at their sizes, are
+/// swash's outlines here.)
+fn mode(read: &Read, size: f32) -> (DWRITE_RENDERING_MODE, f32) {
+    let gdi = ((size * 64.).round() / 64.).max(1.);
+    let ppem = gdi.round() as i32;
+    let range = read.gasp.as_ref().and_then(|(version, ranges)| {
+        let mut min = -1;
+        for &(max, flags) in ranges {
+            let max = i32::from(max);
+            if min < ppem && ppem <= max {
+                return Some((*version, flags));
+            }
+            min = max;
+        }
+        None
+    });
+    match range {
+        Some((version, flags)) if version >= 1 => {
+            let symmetric = flags & 0x8 != 0;
+            match symmetric {
+                true => (DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, size),
+                false => (DWRITE_RENDERING_MODE_NATURAL, size),
+            }
+        }
+        _ if size > 20. || !read.hinted => (DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, size),
+        _ => (DWRITE_RENDERING_MODE_NATURAL, gdi),
+    }
+}
+
+/// A turn for a glyph: its matrix and offset (`glyph_image_transformed`).
+type Turn = ([f32; 4], (f32, f32));
+
+fn draw(
+    cache: &mut Cache,
+    fonts: &mut FontSystem,
+    key: CacheKey,
+    turn: Option<Turn>,
+) -> Option<SwashImage> {
+    if cache.factory.is_none() {
+        cache.factory = Some(factory());
+    }
+    let factory = cache.factory.as_ref()?.as_ref()?;
+    let normal = fonts.get_font(key.font_id, cosmic_text::fontdb::Weight::NORMAL)?;
+    let current = (cache.faces.get(&key.font_id))
+        .is_some_and(|(from, _)| Weak::as_ptr(from) == Arc::as_ptr(&normal));
+    if !current {
+        cache.instances.retain(|slot, _| slot.0 != key.font_id);
+        let read = read(factory, fonts, key.font_id);
+        cache
+            .faces
+            .insert(key.font_id, (Arc::downgrade(&normal), read));
+    }
+    let read = cache.faces[&key.font_id].1.as_ref()?;
+    let slot = (key.font_id, key.font_weight.0, key.font_optical);
+    let face = match cache.instances.get(&slot) {
+        Some(face) => face.clone(),
+        None => {
+            // At the weight it was shaped at, as swash sets `wght`, and at
+            // its optical size where it was shaped at one.
+            let tag = |t: &[u8; 4]| DWRITE_FONT_AXIS_TAG(u32::from_le_bytes(*t));
+            let mut axes = Vec::new();
+            if read.wght {
+                axes.push(DWRITE_FONT_AXIS_VALUE {
+                    axisTag: tag(b"wght"),
+                    value: f32::from(key.font_weight.0),
+                });
+            }
+            if read.opsz && key.font_optical > 0 {
+                axes.push(DWRITE_FONT_AXIS_VALUE {
+                    axisTag: tag(b"opsz"),
+                    value: f32::from(key.font_optical),
+                });
+            }
+            // SAFETY: a plain COM call; the face made is owned.
+            let face: IDWriteFontFace5 = unsafe {
+                read.resource
+                    .CreateFontFace(DWRITE_FONT_SIMULATIONS_NONE, &axes)
+                    .ok()?
+            };
+            let face: IDWriteFontFace = face.cast().ok()?;
+            if cache.instances.len() >= FACES {
+                cache.instances.clear();
+            }
+            cache.instances.insert(slot, face.clone());
+            face
+        }
+    };
+    // The matrix's vertical scale goes into the size, as Skia's does.
+    let stretch = turn.map_or(1., |([_, _, c, d], _)| c.hypot(d));
+    if !(stretch.is_finite() && stretch > 0.) {
         return None;
     }
-    (0..usize::from(at(2)?))
-        .map(|i| Some((at(4 + 4 * i)?, at(6 + 4 * i)?)))
-        .collect()
-}
-
-/// Whether `font` has TrueType bytecode: `maxp`'s largest instructions.
-fn hinted(font: &cosmic_text::Font) -> bool {
-    font.as_swash()
-        .table(u32::from_be_bytes(*b"maxp"))
-        .filter(|table| table.len() >= 32 && table[0..4] == [0, 1, 0, 0])
-        .is_some_and(|table| u16::from_be_bytes([table[26], table[27]]) > 0)
-}
-
-/// Skia's rendering mode and em size for `source` at `ppem`
-/// (`SkScalerContext_DW`, as anomalyco/rune's `rendering_mode` reads it,
-/// MIT): a `gasp` table of version 1 says per size whether to smooth
-/// vertically; without one, hinted fonts at 20 px and under draw without it
-/// at the size GDI rounds to.
-fn chromium_mode(source: &Source, ppem: f32) -> (DWRITE_RENDERING_MODE1, f32) {
-    const SYMMETRIC_SMOOTHING: u16 = 0x0008;
-    let gdi = ((ppem * 64.).round() / 64.).max(1.);
-    if let Some(ranges) = &source.gasp
-        && let Some(&(_, flags)) = ranges
-            .iter()
-            .find(|&&(max, _)| (gdi.round() as i32) <= i32::from(max))
-    {
-        let mode = if flags & SYMMETRIC_SMOOTHING != 0 {
-            DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC
-        } else {
-            DWRITE_RENDERING_MODE1_NATURAL
-        };
-        return (mode, ppem);
-    }
-    if ppem > 20. || !source.hinted {
-        (DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC, ppem)
-    } else {
-        (DWRITE_RENDERING_MODE1_NATURAL, gdi)
-    }
-}
-
-/// `key`'s glyph of `face`, as a coverage mask placed from its pen position.
-fn draw(
-    writer: &Writer,
-    face: &IDWriteFontFace5,
-    source: &Source,
-    key: CacheKey,
-) -> Option<SwashImage> {
-    let size = f32::from_bits(key.font_size_bits);
-    let chromium = crate::text_look() == crate::TextLook::Chromium;
-    let (chromium_mode, em) = chromium_mode(source, size);
-    let size = if chromium { em } else { size };
+    let size = f32::from_bits(key.font_size_bits) * stretch;
+    let (mut rendering, at) = mode(read, size);
+    let grid = match key.flags.contains(CacheKeyFlags::DISABLE_HINTING) {
+        true => {
+            rendering = DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC;
+            DWRITE_GRID_FIT_MODE_DISABLED
+        }
+        false => DWRITE_GRID_FIT_MODE_ENABLED,
+    };
+    // At its subpixel offset (y down here, up in the key), slanted as swash
+    // slants a synthetic italic (14 degrees), then turned.
+    let slant = match key.flags.contains(CacheKeyFlags::FAKE_ITALIC) {
+        true => 14f32.to_radians().tan(),
+        false => 0.,
+    };
+    let ([a, b, c, d], (dx, dy)) = turn.unwrap_or((
+        [1., 0., 0., 1.],
+        (key.x_bin.as_float(), -key.y_bin.as_float()),
+    ));
+    let transform = DWRITE_MATRIX {
+        m11: a / stretch,
+        m12: b / stretch,
+        m21: (c - a * slant) / stretch,
+        m22: (d - b * slant) / stretch,
+        dx,
+        dy,
+    };
     let glyph = key.glyph_id;
     let advance = 0f32;
     let offset = DWRITE_GLYPH_OFFSET::default();
-    let face0: IDWriteFontFace = face.cast().ok()?;
     let run = DWRITE_GLYPH_RUN {
-        fontFace: std::mem::ManuallyDrop::new(Some(face0)),
-        fontEmSize: size,
+        fontFace: std::mem::ManuallyDrop::new(Some(face)),
+        fontEmSize: at,
         glyphCount: 1,
         glyphIndices: &glyph,
         glyphAdvances: &advance,
@@ -306,183 +355,65 @@ fn draw(
         isSideways: false.into(),
         bidiLevel: 0,
     };
-    // SAFETY: the run borrows locals that outlive each call; its face is
-    // released below, the run holding it in a `ManuallyDrop`.
-    let image = unsafe {
-        let cleartype = params().is_some_and(|params| params.cleartype);
-        let antialias = if cleartype || chromium {
-            DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE
-        } else {
-            DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE
-        };
-        let mut mode = DWRITE_RENDERING_MODE1::default();
-        let mut grid = DWRITE_GRID_FIT_MODE::default();
-        let recommended = face.GetRecommendedRenderingMode(
-            size,
-            96.,
-            96.,
-            None,
-            false,
-            DWRITE_OUTLINE_THRESHOLD_ANTIALIASED,
-            DWRITE_MEASURING_MODE_NATURAL,
-            None,
-            &mut mode,
-            &mut grid,
-        );
-        if recommended.is_err()
-            || mode == DWRITE_RENDERING_MODE1_OUTLINE
-            || mode == DWRITE_RENDERING_MODE1_ALIASED
-        {
-            mode = DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC;
-        }
-        // Chromium's: Skia's mode, grid fitting on (its hinting is
-        // "medium"), ClearType's coverage whatever the text then shows.
-        if chromium {
-            (mode, grid) = (chromium_mode, DWRITE_GRID_FIT_MODE_ENABLED);
-        }
-        let analysis = writer.factory.CreateGlyphRunAnalysis(
-            &run,
-            None,
-            mode,
-            DWRITE_MEASURING_MODE_NATURAL,
-            grid,
-            antialias,
-            key.x_bin.as_float(),
-            key.y_bin.as_float(),
-        );
-        analysis
-            .ok()
-            .and_then(|analysis| mask(&analysis, cleartype || chromium, cleartype))
-    };
-    drop(std::mem::ManuallyDrop::into_inner(run.fontFace));
-    image
-}
-
-/// The analysis' coverage, swash's way up: `top` above the baseline, rows
-/// from the top. Grayscale, one byte a pixel; or ClearType's
-/// (`subpixels`), four: red, green and blue coverage (in the screen's
-/// order) and their mean, which a renderer not blending them apart draws as
-/// grayscale. A ClearType analysis (`three`) kept grayscale is its three
-/// coverages averaged, as Skia makes grayscale from ClearType
-/// (`kGenA8FromLCD_Flag`): DirectWrite's own grayscale has 17 levels.
-///
-/// # Safety
-/// `analysis` is a live glyph run analysis.
-unsafe fn mask(
-    analysis: &IDWriteGlyphRunAnalysis,
-    three: bool,
-    subpixels: bool,
-) -> Option<SwashImage> {
-    let cleartype = three;
-    let kind = if cleartype {
-        DWRITE_TEXTURE_CLEARTYPE_3x1
-    } else {
-        DWRITE_TEXTURE_ALIASED_1x1
-    };
-    // SAFETY: the bounds and the texture are read into memory owned here.
-    unsafe {
-        let bounds = analysis.GetAlphaTextureBounds(kind).ok()?;
-        let width = u32::try_from(bounds.right - bounds.left).unwrap_or(0);
-        let height = u32::try_from(bounds.bottom - bounds.top).unwrap_or(0);
-        let pixels = width as usize * height as usize;
-        let mut data = vec![0u8; pixels * if cleartype { 3 } else { 1 }];
-        if !data.is_empty() {
-            analysis.CreateAlphaTexture(kind, &bounds, &mut data).ok()?;
-        }
-        let mut image = SwashImage::new();
-        image.placement = Placement {
-            left: bounds.left,
-            top: -bounds.top,
-            width,
-            height,
-        };
-        if cleartype && !subpixels {
-            image.content = SwashContent::Mask;
-            image.data = data
-                .chunks_exact(3)
-                .map(|rgb| ((u16::from(rgb[0]) + u16::from(rgb[1]) + u16::from(rgb[2])) / 3) as u8)
-                .collect();
-        } else if cleartype {
-            let bgr = params().is_some_and(|params| params.bgr);
-            image.content = SwashContent::SubpixelMask;
-            image.data = data
-                .chunks_exact(3)
-                .flat_map(|rgb| {
-                    let [r, g, b] = if bgr {
-                        [rgb[2], rgb[1], rgb[0]]
-                    } else {
-                        [rgb[0], rgb[1], rgb[2]]
-                    };
-                    let mean = ((u16::from(r) + u16::from(g) + u16::from(b) + 1) / 3) as u8;
-                    [r, g, b, mean]
-                })
-                .collect();
-        } else {
-            image.content = SwashContent::Mask;
-            image.data = data;
-        }
-        Some(image)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache};
-
-    #[test]
-    fn a_glyph_sits_where_swash_puts_it_with_as_much_ink() {
-        if !super::available() {
-            return;
-        }
-        let mut fonts = FontSystem::new();
-        let mut swash = SwashCache::new();
-        let mut buffer = Buffer::new(&mut fonts, Metrics::new(13., 18.));
-        buffer.set_text(
-            "Hamburgefonstiv",
-            &Attrs::new().family(Family::SansSerif),
-            Shaping::Advanced,
-            None,
-        );
-        buffer.shape_until_scroll(&mut fonts, false);
-        let mut checked = 0;
-        for run in buffer.layout_runs() {
-            for glyph in run.glyphs {
-                let key = glyph.physical((0., 0.), 1.).cache_key;
-                let (Some(ours), Some(theirs)) = (
-                    super::glyph_image(&mut fonts, key),
-                    swash.get_image_uncached(&mut fonts, key),
-                ) else {
-                    continue;
-                };
-                if theirs.placement.width == 0 {
-                    continue;
-                }
-                let ink = |image: &cosmic_text::SwashImage| match image.content {
-                    cosmic_text::SwashContent::SubpixelMask => image
-                        .data
-                        .chunks_exact(4)
-                        .map(|p| u32::from(p[3]))
-                        .sum::<u32>()
-                        as f32,
-                    _ => image.data.iter().map(|&a| u32::from(a)).sum::<u32>() as f32,
-                };
-                let (a, b) = (ink(&ours), ink(&theirs));
-                assert!(
-                    (ours.placement.left - theirs.placement.left).abs() <= 2,
-                    "left {:?} {:?}",
-                    ours.placement,
-                    theirs.placement
-                );
-                assert!(
-                    (ours.placement.top - theirs.placement.top).abs() <= 2,
-                    "top {:?} {:?}",
-                    ours.placement,
-                    theirs.placement
-                );
-                assert!((a / b - 1.).abs() < 0.35, "ink {a} against {b}");
-                checked += 1;
+    // SAFETY: the run's pointers are to locals alive through the calls; the
+    // texture is as large as the bounds it is asked for.
+    let drawn = unsafe {
+        // As Skia asks: through `IDWriteFactory2` only to turn grid
+        // fitting off, else the first factory's (DirectWrite 2's is poor at
+        // ClearType with grid fitting, Skia notes).
+        let analysis = match grid == DWRITE_GRID_FIT_MODE_DISABLED {
+            true => factory.analysis.CreateGlyphRunAnalysis(
+                &run,
+                Some(&transform),
+                rendering,
+                DWRITE_MEASURING_MODE_NATURAL,
+                grid,
+                DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+                0.,
+                0.,
+            ),
+            false => {
+                let base: &IDWriteFactory = &factory.factory;
+                base.CreateGlyphRunAnalysis(
+                    &run,
+                    1.,
+                    Some(&transform),
+                    rendering,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                    0.,
+                    0.,
+                )
             }
-        }
-        assert!(checked > 10);
-    }
+        };
+        analysis.and_then(|analysis| {
+            let bounds: RECT = analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1)?;
+            if bounds.left >= bounds.right || bounds.top >= bounds.bottom {
+                return Ok(None);
+            }
+            let (w, h) = (
+                (bounds.right - bounds.left) as usize,
+                (bounds.bottom - bounds.top) as usize,
+            );
+            let mut rgb = vec![0u8; w * h * 3];
+            analysis.CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut rgb)?;
+            // Each pixel's three subpixels' mean, as Skia's `RGBToA8`.
+            let data = (rgb.as_chunks::<3>().0.iter())
+                .map(|&[r, g, b]| ((u16::from(r) + u16::from(g) + u16::from(b)) / 3) as u8)
+                .collect();
+            Ok(Some((bounds, w, h, data)))
+        })
+    };
+    // The run's face reference, given back.
+    drop(std::mem::ManuallyDrop::into_inner(run.fontFace));
+    let (bounds, w, h, data) = drawn.ok()??;
+    let mut image = SwashImage::new();
+    image.content = SwashContent::Mask;
+    image.placement = Placement {
+        left: bounds.left,
+        top: -bounds.top,
+        width: w as u32,
+        height: h as u32,
+    };
+    image.data = data;
+    Some(image)
 }

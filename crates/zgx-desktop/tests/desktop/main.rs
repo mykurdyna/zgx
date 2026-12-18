@@ -16,6 +16,8 @@ mod chip_selection;
 mod damage;
 #[path = "../decorations.rs"]
 mod decorations;
+#[path = "../desktop_scale.rs"]
+mod desktop_scale;
 #[path = "../logical_accessibility.rs"]
 mod logical_accessibility;
 #[path = "../menu_accessibility.rs"]
@@ -28,6 +30,8 @@ mod overlays_accessibility;
 mod patched_deps;
 #[path = "../raster_scroll_copy.rs"]
 mod raster_scroll_copy;
+#[path = "../raster_shadow_order.rs"]
+mod raster_shadow_order;
 #[path = "../raster_text_parity.rs"]
 mod raster_text_parity;
 #[path = "../rich_text.rs"]

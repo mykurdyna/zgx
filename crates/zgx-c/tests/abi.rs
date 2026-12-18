@@ -51,6 +51,17 @@ impl Tree {
                 flag::STYLED
             } else {
                 0
+            } | if props
+                .iter()
+                .any(|p| (extra::ID..=extra::LABEL).contains(&p.prop))
+            {
+                flag::NAMED
+            } else {
+                0
+            } | if props.iter().any(|p| p.prop >= extra::AREA) {
+                flag::AREA
+            } else {
+                0
             },
             props: at,
             props_len: props.len() as u32,
@@ -152,6 +163,217 @@ fn a_click_calls_its_handler_and_a_text_follows_its_state() {
     // SAFETY: live.
     unsafe { zgx_state_int_set(count, -1) };
     assert!(h.has("Clicked -1 times"));
+    // SAFETY: the handle this test made, released once.
+    unsafe { zgx_state_int_release(count) };
+}
+
+/// A text function's: "n is <count>", lent from a buffer it keeps (as the
+/// Odin bindings' lend theirs), counting its calls.
+struct Worded {
+    count: *const c_void,
+    calls: usize,
+    out: String,
+}
+unsafe extern "C" fn worded(data: *mut c_void, _: *mut c_void, out: *mut RawProp) {
+    // SAFETY: the test's `Worded`, live while it runs.
+    let w = unsafe { &mut *data.cast::<Worded>() };
+    w.calls += 1;
+    // SAFETY: a live state.
+    w.out = format!("n is {}", unsafe { zgx_state_int_get(w.count) });
+    // SAFETY: zgx's to write.
+    unsafe { *out = str_prop(&w.out) };
+}
+
+#[test]
+fn a_text_part_a_function_gives_follows_what_it_reads_and_goes_with_its_text() {
+    let h = Headless::new();
+    // SAFETY: the headless interface's runtime.
+    let count = unsafe { zgx_state_int_new(h.runtime(), 1) };
+    let mut w = Worded {
+        count,
+        calls: 0,
+        out: String::new(),
+    };
+    let given: StyleFn = worded;
+    let fn_part = p(
+        extra::TEXT,
+        tag::FN,
+        0,
+        given as *const () as u64,
+        &mut w as *mut Worded as u64,
+        0,
+    );
+    let mut t = Tree::default();
+    t.node(kind::TEXT, &[str_prop("Now "), fn_part], &[]);
+    h.mount(&t);
+    assert!(h.has("Now n is 1"));
+    assert_eq!(w.calls, 1);
+    // SAFETY: live.
+    unsafe { zgx_state_int_set(count, 2) };
+    assert!(h.has("Now n is 2"));
+    assert_eq!(w.calls, 2);
+    // A span's part too.
+    let mut t = Tree::default();
+    let span = t.node(areas::text::kind::SPAN, &[fn_part], &[]);
+    t.node(areas::text::kind::RICH, &[], &[span]);
+    h.mount(&t);
+    assert!(h.has("n is 2"));
+    // SAFETY: live.
+    unsafe { zgx_state_int_set(count, 3) };
+    assert!(h.has("n is 3"));
+    // SAFETY: the handle this test made, released once.
+    unsafe { zgx_state_int_release(count) };
+}
+
+/// A list's rows, each a text function's ("row <index>: <count>"), and
+/// the rows whose functions were asked.
+struct Asked {
+    count: *const c_void,
+    asked: Vec<u64>,
+    tree: Tree,
+    out: String,
+}
+unsafe extern "C" fn asked_row(data: *mut c_void, _: *mut c_void, index: u64, out: *mut RawTree) {
+    // SAFETY: the test's `Asked`, alive while the list is.
+    let a = unsafe { &mut *data.cast::<Asked>() };
+    let given: StyleFn = asked_text;
+    a.tree = Tree::default();
+    let part = p(
+        extra::TEXT,
+        tag::FN,
+        0,
+        given as *const () as u64,
+        data as u64,
+        index,
+    );
+    a.tree.node(kind::TEXT, &[part], &[]);
+    // SAFETY: zgx's to write.
+    unsafe { *out = a.tree.raw() };
+}
+unsafe extern "C" fn asked_text(data: *mut c_void, user: *mut c_void, out: *mut RawProp) {
+    // SAFETY: the test's `Asked`, alive while the list is.
+    let a = unsafe { &mut *data.cast::<Asked>() };
+    a.asked.push(user as u64);
+    // SAFETY: a live state.
+    a.out = format!("row {}: {}", user as u64, unsafe {
+        zgx_state_int_get(a.count)
+    });
+    // SAFETY: zgx's to write.
+    unsafe { *out = str_prop(&a.out) };
+}
+
+#[test]
+fn a_rows_text_function_goes_with_its_row() {
+    let h = Headless::new();
+    // SAFETY: the headless interface's runtime.
+    let (offset, count) = unsafe {
+        (
+            zgx_state_f32_new(h.runtime(), 0.),
+            zgx_state_int_new(h.runtime(), 1),
+        )
+    };
+    let mut a = Box::new(Asked {
+        count,
+        asked: Vec::new(),
+        tree: Tree::default(),
+        out: String::new(),
+    });
+    let row: RowFn = asked_row;
+    let mut t = Tree::default();
+    let list = t.node(
+        kind::LIST,
+        &[
+            p(extra::LIST_COUNT, tag::NUM, 0, 10_000f64.to_bits(), 0, 0),
+            p(extra::LIST_ROW_HEIGHT, tag::NUM, 0, 20f64.to_bits(), 0, 0),
+            p(extra::LIST_OFFSET, tag::STATE_F32, 0, offset as u64, 0, 0),
+            p(
+                extra::LIST_ROW,
+                tag::FN,
+                0,
+                row as *const () as u64,
+                &mut *a as *mut Asked as u64,
+                0,
+            ),
+            p(style("w_full"), tag::BOOL, 1, 0, 0, 0),
+            p(style("h_full"), tag::BOOL, 1, 0, 0, 0),
+        ],
+        &[],
+    );
+    t.node(
+        kind::COLUMN,
+        &[
+            p(style("w_full"), tag::BOOL, 1, 0, 0, 0),
+            p(style("h_full"), tag::BOOL, 1, 0, 0, 0),
+        ],
+        &[list],
+    );
+    h.mount(&t);
+    assert!(h.has("row 0: 1"));
+    // SAFETY: live.
+    unsafe { zgx_state_f32_set(offset, 500. * 20.) };
+    assert!(h.has("row 500: 1"));
+    assert!(!h.has("row 0: 1"));
+    a.asked.clear();
+    // SAFETY: live.
+    unsafe { zgx_state_int_set(count, 2) };
+    assert!(h.has("row 500: 2"));
+    // Only the rows in view (and those made past its edges) are asked: the
+    // rows scrolled away went, and their functions with them.
+    assert!(!a.asked.is_empty());
+    assert!(a.asked.iter().all(|i| *i >= 490), "{:?}", a.asked);
+    drop(h);
+    // SAFETY: the handles this test made, each released once.
+    unsafe {
+        zgx_state_f32_release(offset);
+        zgx_state_int_release(count);
+    }
+}
+
+#[test]
+fn a_computed_text_holds_what_its_function_writes_until_released() {
+    let h = Headless::new();
+    // SAFETY: the headless interface's runtime.
+    let count = unsafe { zgx_state_int_new(h.runtime(), 5) };
+    let mut w = Worded {
+        count,
+        calls: 0,
+        out: String::new(),
+    };
+    // SAFETY: the runtime, and a function reading a live `Worded`.
+    let text = unsafe {
+        zgx_computed_str_new(
+            h.runtime(),
+            worded,
+            &mut w as *mut Worded as *mut c_void,
+            std::ptr::null_mut(),
+        )
+    };
+    let mut t = Tree::default();
+    t.node(
+        kind::TEXT,
+        &[
+            str_prop("["),
+            p(extra::TEXT, tag::STATE_STR, 0, text as u64, 0, 0),
+            str_prop("]"),
+        ],
+        &[],
+    );
+    h.mount(&t);
+    assert!(h.has("[n is 5]"));
+    // SAFETY: live.
+    unsafe { zgx_state_int_set(count, 6) };
+    assert!(h.has("[n is 6]"));
+    let mut read = [0u8; 16];
+    // SAFETY: live; 16 bytes of room.
+    let len = unsafe { zgx_state_str_get(text, read.as_mut_ptr(), read.len()) };
+    assert_eq!(&read[..len], b"n is 6");
+    // SAFETY: made above, released once.
+    unsafe { zgx_computed_release(text) };
+    let calls = w.calls;
+    // SAFETY: live.
+    unsafe { zgx_state_int_set(count, 7) };
+    assert!(h.has("[n is 6]"));
+    assert_eq!(w.calls, calls);
     // SAFETY: the handle this test made, released once.
     unsafe { zgx_state_int_release(count) };
 }
@@ -284,22 +506,56 @@ fn names(text: &str, before: &str, after: &str) -> std::collections::BTreeSet<St
 fn the_header_and_the_bindings_declare_every_function() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let read = |p: &str| std::fs::read_to_string(dir.join(p)).expect(p);
-    let lib = read("src/lib.rs");
+    let mut lib = read("src/lib.rs") + &read("src/compose.rs") + &read("src/post.rs");
+    let mut header_text = read("include/zgx.h");
+    let mut odin_text = read("../../bindings/odin/zgx/foreign.odin");
+    // Each area's own: its module, header and Odin file.
+    for area in areas::AREAS {
+        lib += &read(&format!("src/{}.rs", area.name));
+        // And its submodules' (`src/embed/audio.rs`, `src/platform/fetch.rs`).
+        if let Ok(dir) = std::fs::read_dir(dir.join("src").join(area.name)) {
+            let mut files: Vec<_> = dir.filter_map(|e| Some(e.ok()?.path())).collect();
+            files.sort();
+            for file in files {
+                lib += &std::fs::read_to_string(&file).expect("an area's submodule");
+            }
+        }
+        header_text += &read(&format!("include/zgx_{}.h", area.name));
+        odin_text += &read(&format!("../../bindings/odin/zgx/{}.odin", area.name));
+    }
     let mut exported = names(&lib, "extern \"C\" fn ", "(");
     // The states' four each, the macro's.
     exported.extend(names(&lib, ": ", ","));
     exported.extend(names(&lib, ", ", ","));
     exported.extend(names(&lib, ", ", ";"));
+    // The peeks', one a line (`i64: zgx_state_int_peek;`).
+    exported.extend(names(&lib, ": ", ";"));
     assert!(exported.contains("zgx_state_bool_release") && exported.contains("zgx_view_build"));
-    let header = names(&read("include/zgx.h"), " *", "(");
-    let header = &header | &names(&read("include/zgx.h"), " ", "(");
-    let odin = names(
-        &read("../../bindings/odin/zgx/foreign.odin"),
-        "\t",
-        " :: proc(",
-    );
+    let header = names(&header_text, " *", "(");
+    let header = &header | &names(&header_text, " ", "(");
+    let odin = names(&odin_text, "\t", " :: proc(");
     assert_eq!(header, exported, "include/zgx.h");
     assert_eq!(odin, exported, "bindings/odin/zgx/foreign.odin");
+}
+
+/// The headers compile as C, each area's after zgx.h's own: a name two
+/// declare differently fails here, not in a C caller's build. Where no C
+/// compiler is on the path (`cc`), nothing to check.
+#[test]
+fn the_headers_compile_as_c() {
+    let header = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("include/zgx.h");
+    let checked = std::process::Command::new("cc")
+        .args(["-fsyntax-only", "-Wall", "-Werror", "-x", "c"])
+        .arg(&header)
+        .output();
+    let Ok(checked) = checked else {
+        return;
+    };
+    assert!(
+        checked.status.success(),
+        "include/zgx.h: {}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
 }
 
 /// A child must be an earlier node: one later, or the node itself, is left
@@ -314,6 +570,24 @@ fn a_child_after_its_parent_is_left_out() {
     t.node(kind::COLUMN, &[], &[looped]);
     h.mount(&t);
     assert!(h.has("early"));
+}
+
+/// A kind or a property of an area that has none of that number yet (an
+/// older library, a newer binding) is passed over: a column holding its
+/// children, the property unread.
+#[test]
+fn an_area_kind_or_property_unknown_is_passed_over() {
+    // Area 1 enabled, as an app using it has (its property unknown).
+    zgx_c::containers::zgx_area_containers();
+    let h = Headless::new();
+    let mut t = Tree::default();
+    let inner = t.node(kind::TEXT, &[str_prop("inside")], &[]);
+    let unknown = p(areas::first_extra(1) + 0xFF, tag::BOOL, 1, 0, 0, 0);
+    let area = t.node(areas::first_kind(12) + 63, &[unknown], &[inner]);
+    t.node(kind::COLUMN, &[], &[area]);
+    assert_ne!(t.nodes[1].flags & flag::AREA, 0);
+    h.mount(&t);
+    assert!(h.has("inside"));
 }
 
 fn bounds(h: &Headless, s: &str, up: u32) -> [f32; 4] {
@@ -629,3 +903,36 @@ fn a_computed_value_follows_what_it_reads() {
     assert!(h.has("Twice: 42"));
     drop(h);
 }
+
+/// Messages loaded on an interface end with it: the thread's catalog keeps
+/// neither its runtime nor what lives on it (states, owners) once it ends.
+#[test]
+fn messages_loaded_on_an_interface_end_with_it() {
+    let dir = std::env::temp_dir().join(format!("zgx-c-i18n-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("en.json"), r#"{"hello": "Hello"}"#).unwrap();
+    let path = dir.to_str().unwrap();
+    let h = Headless::new();
+    // SAFETY: the headless interface's runtime; the texts live for the call.
+    let (loaded, runtime) = unsafe {
+        let loaded = zgx_c::text::zgx_i18n_load(
+            h.runtime(),
+            path.as_ptr(),
+            path.len(),
+            std::ptr::null(),
+            0,
+            None,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        (loaded, (*h.runtime()).downgrade())
+    };
+    assert!(loaded);
+    drop(h);
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(runtime.upgrade().is_none(), "the catalog kept its runtime");
+}
+
+// Composition.
+#[path = "abi/compose.rs"]
+mod compose;

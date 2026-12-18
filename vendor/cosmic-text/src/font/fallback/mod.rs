@@ -74,6 +74,14 @@ pub trait Fallback: Send + Sync {
 
     /// Fallbacks to use per script
     fn script_fallback(&self, script: Script, locale: &str) -> &[&'static str];
+
+    /// zgx patch: whether a common fallback family is taken at its nearest
+    /// weight when it lacks the weight asked for, before the next family is
+    /// looked at: family before weight, as fontconfig sorts faces (and CSS
+    /// matches them). By default only a face of the weight asked for is.
+    fn common_at_any_weight(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default)]
@@ -87,6 +95,8 @@ pub struct Fallbacks {
     /// Chinese (`FontFeatures::HAN` 4 to 6), whatever the locale.
     chinese: [Range<usize>; 3],
     locale: String,
+    /// zgx: `Fallback::common_at_any_weight`.
+    common_at_any_weight: bool,
 }
 
 impl Fallbacks {
@@ -133,6 +143,7 @@ impl Fallbacks {
             script_fallback_ranges,
             chinese,
             locale,
+            common_at_any_weight: fallbacks.common_at_any_weight(),
         }
     }
 
@@ -220,6 +231,10 @@ pub struct FontFallbackIter<'a> {
     ideal_weight: fontdb::Weight,
     /// zgx: the optical size fonts are instanced at (0: their default).
     optical: u16,
+    /// zgx: the size the platform's fallback is asked for faces at
+    /// (`Attrs::platform_size`; `optical` unless set).
+    #[cfg(target_os = "macos")]
+    platform_size: u16,
     /// zgx: where the last stage stands for this word: 0 not looked at,
     /// 1 looking at every face, 2 or more giving the faces it found before
     /// for the word's characters (`FontSystem::scanned`), the next being
@@ -266,9 +281,19 @@ impl<'a> FontFallbackIter<'a> {
             end: false,
             ideal_weight,
             optical,
+            #[cfg(target_os = "macos")]
+            platform_size: optical,
             last: 0,
             given: false,
         }
+    }
+
+    /// zgx: the platform's fallback asked for faces at `size` (pixels; 0:
+    /// the default), the text's size on the device (`Attrs::platform_size`).
+    #[cfg(target_os = "macos")]
+    pub fn platform_size(mut self, size: u16) -> Self {
+        self.platform_size = size;
+        self
     }
 
 
@@ -315,17 +340,19 @@ impl<'a> FontFallbackIter<'a> {
 
     /// zgx patch: as `next` leaves it after giving the font found at `place`.
     pub(crate) fn pass_to(&mut self, place: SearchPlace) {
-        self.default_i = 1;
+        // Every default family passed: the search went on from there.
+        self.default_i = self.default_families.len();
         self.given = true;
         self.script_i = place.script_i;
         self.common_i = place.common_i;
         self.other_i = place.other_i;
     }
 
-    /// zgx patch: whether the search gave its font with its default family
-    /// passed and none left to look at: one `pass_to` can come back to.
+    /// zgx patch: whether the search gave its font with its default
+    /// families passed (a named family and, on Windows, Arial after it:
+    /// `shape_run`) and none left to look at: one `pass_to` can come back to.
     pub(crate) fn past_default(&self) -> bool {
-        self.default_i == 1 && !self.end
+        self.default_i == self.default_families.len() && !self.end
     }
 
     /// zgx patch: `FontSystem::first_fallback` for the run's scripts, which
@@ -420,12 +447,22 @@ impl<'a> FontFallbackIter<'a> {
     #[cfg(feature = "std")]
     fn platform_face(&mut self, n: usize) -> Option<(fontdb::ID, u16)> {
         self.font_system.platform.as_ref()?;
+        #[cfg(not(target_os = "macos"))]
         let (weight, size) = (self.ideal_weight.0, self.optical);
+        #[cfg(target_os = "macos")]
+        let (weight, size) = (self.ideal_weight.0, self.platform_size);
+        // The run's own face, which the platform's search starts from
+        // (`PlatformFallbackFn`): the one its family's query picked, first;
+        // none for a family not installed (whose first key is any face).
+        let base = (self.font_match_keys.first())
+            .filter(|key| key.query)
+            .map(|key| key.id);
         let mut seen: Vec<fontdb::ID> = Vec::new();
         // (ASCII the run's face holds: it is asked only for what the faces
         // before it lack, as Chrome asks it.)
         for c in self.word.chars().filter(|c| !c.is_whitespace() && !c.is_ascii()) {
-            let Some((id, wght)) = self.font_system.platform_face(c, weight, size) else {
+            let said = self.font_system.shape_buffer.said;
+            let Some((id, wght)) = self.font_system.platform_face(c, weight, size, base, said) else {
                 continue;
             };
             if seen.contains(&id) {
@@ -584,19 +621,21 @@ impl<'a> FontFallbackIter<'a> {
             }
 
             match (is_mono, default_font_match_key.as_ref()) {
+                // zgx: the next family of the list, if any (Windows' CSS
+                // sans-serif after a named family: `shape_run`).
                 (false, None) => {
                     missing_warn!(
                         "No default font match for {:?} at weight {}",
                         self.default_families[self.default_i - 1],
                         self.ideal_weight.0,
                     );
-                    break 'DEF_FAM;
+                    continue 'DEF_FAM;
                 }
                 (false, Some(m_key)) => {
                     if let Some(font) = self.font_system.get_font_at(m_key.id, self.ideal_weight, self.optical) {
                         return Some(font);
                     }
-                    break 'DEF_FAM;
+                    continue 'DEF_FAM;
                 }
                 (true, None) => (),
                 (true, Some(m_key)) => {
@@ -735,14 +774,34 @@ impl<'a> FontFallbackIter<'a> {
         }
 
         let common_families = fallbacks.common_fallback();
+        // zgx: or, where the fallback says so, the family's nearest weight
+        // (the keys are sorted by how far their weight is).
+        let any_weight = fallbacks.common_at_any_weight;
         while self.common_i < common_families.len() {
             let common_family = common_families[self.common_i];
             self.common_i += 1;
-            for m_key in font_match_keys_iter(false) {
-                if self.face_contains_family(m_key.id, common_family) {
-                    if let Some(font) = self.font_system.get_font_at(m_key.id, self.ideal_weight, self.optical) {
-                        return Some(font);
-                    }
+            // zgx: the family's faces, found once (`FontSystem::common_faces`):
+            // each key's face looked for among them, not its names compared.
+            let keys = self.font_match_keys;
+            let mut from = 0;
+            loop {
+                let faces = self.font_system.common_faces(self.common_i - 1, common_family);
+                let found = match faces.is_empty() {
+                    true => None,
+                    false => keys[from..]
+                        .iter()
+                        .position(|m_key| {
+                            (m_key.font_weight_diff == 0 || m_key.variable_weight_match || any_weight)
+                                && faces.contains(&m_key.id)
+                        })
+                        .map(|at| from + at),
+                };
+                let Some(at) = found else {
+                    break;
+                };
+                from = at + 1;
+                if let Some(font) = self.font_system.get_font_at(keys[at].id, self.ideal_weight, self.optical) {
+                    return Some(font);
                 }
             }
             log::debug!("failed to find family '{common_family}'");

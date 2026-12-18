@@ -181,6 +181,27 @@ fn fractional_scrolling_moves_content_by_whole_device_pixels() {
     assert_eq!(top - ui.scene.borrow().bounds(row).y, moved.round());
 }
 
+#[test]
+fn a_view_mounted_scrolled_starts_where_its_state_says() {
+    // As a page's `scrollTop` set before it shows: held, and past its end,
+    // at its end, once its content is laid out.
+    for (start, shown) in [(60., 60.), (1000., 400.)] {
+        let mut ui = Ui::new(500., 300.);
+        let offset = ui.signal(start);
+        let view = ui.mount(
+            scroll(offset.clone())
+                .w(200.)
+                .h(100.)
+                .child(div().id("row").h(500.)),
+        );
+        ui.prepare_frame();
+        let row = view.find("row").unwrap();
+        let top = ui.scene.borrow().bounds(view.node()).y;
+        assert_eq!(offset.get(), shown, "from {start}");
+        assert_eq!(top - ui.scene.borrow().bounds(row).y, shown, "from {start}");
+    }
+}
+
 /// How far a row moved in a scroll view shown at `start`, scrolled to `raw`,
 /// then shown at `end`.
 fn shown_after_scale_change(start: f32, end: f32, raw: f32) -> f32 {
@@ -287,56 +308,4 @@ fn a_moved_layer_repaints_what_changed_after_the_move_where_it_was() {
         covered(Rect::new(0., 116., 120., 20.)),
         "the bar: {damage:?}"
     );
-}
-fn height(ui: &Ui, view: &zgx::compose::ViewHandle, id: &str) -> f32 {
-    ui.scene.borrow().bounds(view.find(id).unwrap()).height
-}
-#[test]
-fn an_auto_height_scroll_takes_its_content_height_within_its_min_and_max() {
-    let mut ui = Ui::new(600., 800.);
-    let lines = ui.signal(1usize);
-    let read = lines.clone();
-    let offset = ui.signal(0.);
-    let view = ui.mount(
-        div()
-            .flex_col()
-            .items_start()
-            .child(
-                scroll(offset.clone())
-                    .id("capped")
-                    .w(220.)
-                    .h_auto()
-                    .max_h(192.)
-                    .child(switch(
-                        move || read.get(),
-                        |lines, _| div().h(20. * lines as f32),
-                    )),
-            )
-            .child(
-                scroll(ui.signal(0.))
-                    .id("floored")
-                    .w(220.)
-                    .reactive_style(|| Styles::new().h_auto().min_h(60.).max_h(192.))
-                    .child(div().h(20.)),
-            )
-            .child(
-                scroll(ui.signal(0.))
-                    .id("default")
-                    .w(220.)
-                    .child(div().h(20.)),
-            ),
-    );
-    ui.prepare_frame();
-    assert_eq!(height(&ui, &view, "capped"), 20.);
-    assert_eq!(height(&ui, &view, "floored"), 60.);
-    assert_eq!(height(&ui, &view, "default"), 240.);
-    lines.set(4);
-    ui.prepare_frame();
-    assert_eq!(height(&ui, &view, "capped"), 80.);
-    lines.set(30);
-    ui.prepare_frame();
-    assert_eq!(height(&ui, &view, "capped"), 192.);
-    offset.set(10000.);
-    ui.prepare_frame();
-    assert_eq!(offset.get(), 600. - 192.);
 }

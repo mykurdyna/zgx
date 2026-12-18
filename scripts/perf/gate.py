@@ -146,6 +146,11 @@ SCENES = [
     ('micro-vscroll-fixed', 'zgx-desktop', 'micro_bench', {'SCENE': 'vscroll-fixed', 'OPS': '300', 'WARMUP': '50', 'RENDER': '0'}),
     ('micro-vscroll-variable', 'zgx-desktop', 'micro_bench', {'SCENE': 'vscroll-variable', 'OPS': '300', 'WARMUP': '50',
                                                               'RENDER': '0'}),
+    # The fixed list again, each row's label made by a closure reading a
+    # state an operation also sets (`text_signal`): a row's text worked out
+    # from its record.
+    ('micro-vscroll-derived', 'zgx-desktop', 'micro_bench', {'SCENE': 'vscroll-derived', 'OPS': '300', 'WARMUP': '50',
+                                                             'RENDER': '0', 'READS': 'vscroll-derived'}),
     # A long text area scrolled a little a frame, as a wheel or a trackpad
     # does (editor_scroll_bench): 2,000 lines of code, 12 points a step, laid
     # out with the lines coming into view shaped and nothing drawn.
@@ -169,7 +174,28 @@ SCENES = [
     ('micro-vscroll-variable-c', 'zgx-c', 'micro_c_bench', {'SCENE': 'vscroll-variable', 'OPS': '300',
                                                             'WARMUP': '50', 'RENDER': '0',
                                                             'READS': 'vscroll-variable'}),
+    # Its labels as text procs (`ui.reactive_text`).
+    ('micro-vscroll-derived-c', 'zgx-c', 'micro_c_bench', {'SCENE': 'vscroll-derived', 'OPS': '300', 'WARMUP': '50',
+                                                           'RENDER': '0', 'READS': 'vscroll-derived'}),
+    # The three again with every element named (`IDS=named`: an id, marked
+    # as the Odin bindings mark one): what ids cost an app with no plugin
+    # owner, which should be nothing next to the cells above.
+    ('micro-state-c-ids', 'zgx-c', 'micro_c_bench', {'SCENE': 'state', 'OPS': '300', 'WARMUP': '50', 'RENDER': '0',
+                                                     'IDS': 'named', 'READS': 'IDS'}),
+    ('micro-vscroll-fixed-c-ids', 'zgx-c', 'micro_c_bench', {'SCENE': 'vscroll-fixed', 'OPS': '300', 'WARMUP': '50',
+                                                             'RENDER': '0', 'IDS': 'named', 'READS': 'IDS'}),
+    ('micro-vscroll-variable-c-ids', 'zgx-c', 'micro_c_bench', {'SCENE': 'vscroll-variable', 'OPS': '300',
+                                                                'WARMUP': '50', 'RENDER': '0', 'IDS': 'named',
+                                                                'READS': 'IDS'}),
     ('mount', 'zgx-script', 'mount_bench', {}),
+    # The same, 1,000 rows, with a native owner adding at an element the
+    # script lacks: every element built where owners add, none matching
+    # (each checks its origin and path), as an app with a plugin pays.
+    ('mount-composed', 'zgx-script', 'mount_bench', {'N': '1000', 'ONLY': 'luau', 'COMPOSE': 'unrelated',
+                                                     'READS': 'COMPOSE'}),
+    # The same, the first row wrapped (an owner's `wrap`) and unwrapped 20
+    # times, a frame each: the row moves into the wrap and back, kept.
+    ('mount-wrap', 'zgx-script', 'mount_bench', {'N': '1000', 'ONLY': 'luau', 'WRAPS': '20', 'READS': 'WRAPS'}),
     # The rows it publishes, made beforehand for every update, are the
     # bench's own and uncounted (`gate_marks`: cachegrind's client requests),
     # since 0.1.8; before, they were a quarter of the cell. Its allocator
@@ -181,6 +207,10 @@ SCENES = [
     # without them (0.23% to 0.33%), the other cells about the same.
     ('script-update', 'zgx-script', 'update_bench', {'TICKS': '200', 'GLIBC_TUNABLES': 'glibc.malloc.mxfast=0'}),
     ('anime', 'zgx-script', 'anime_bench', {}),
+    # The same motion built and animated through zgx-c, as an Odin app does
+    # (anime_c_bench): every dot a native tree's node with a class, one
+    # `zgx_animate`. What anime's native elements cost over Luau's.
+    ('anime-c', 'zgx-c', 'anime_c_bench', {}),
     ('script-layout', 'zgx-script', 'script_layout_bench', {}),
     # Spans in Luau: read, lowered and mounted again each pass (plain, then
     # shaped as a markdown paragraph is), and restyled through a state.
@@ -456,6 +486,10 @@ def runs_scene(checkout, env, package=None, example=None):
     if 'READS' in env and package and example:
         # An app scene's settings are read by `apps.rs`, its bench's.
         sources = [checkout / 'crates' / package_in(checkout, package) / 'examples' / f'{example}.rs']
+        # And the modules it takes in by path (`micro_harness.rs`, where
+        # micro_bench's scenes are).
+        if sources[0].exists():
+            sources += [sources[0].parent / m for m in re.findall(r'#\[path = "([^"]+)"\]', sources[0].read_text())]
         if 'APP' in env:
             sources.append(apps)
         if not any(s.exists() and f'"{env["READS"]}"' in s.read_text() for s in sources):

@@ -175,7 +175,7 @@ fn news(app: &Harness) -> String {
         .borrow()
         .iter()
         .find(|(_, node)| node.role == zgx::semantics::Role::Status)
-        .map(|(_, node)| node.label.clone())
+        .map(|(_, node)| node.label.to_string())
         .unwrap_or_default()
 }
 
@@ -1732,7 +1732,10 @@ fn a_runs_stated_size_is_what_shaping_measures() {
         }
         let (width, height) = scene.measure_text_with_font(text, *font_size, None, item.font);
         assert!(
-            (item.bounds.width - width).abs() <= 1. / 256. && item.bounds.height == height,
+            // Shaping's rounded up to a 64th (`text_layout::layout_width`),
+            // the grid's stated size not.
+            (item.bounds.width - width).abs() <= 1. / 64. + 1. / 256.
+                && item.bounds.height == height,
             "{text:?} laid out {:?}, shaped {:?}",
             (item.bounds.width, item.bounds.height),
             (width, height)

@@ -796,7 +796,7 @@ mod spelling {
                 found.iter().any(|r| &text[r.clone()] == "quikc"),
                 "{found:?}"
             );
-            assert!(!super::guesses("quikc").is_empty());
+            assert!(super::guesses("quikc").iter().any(|g| g == "quick"));
         }
     }
 }
