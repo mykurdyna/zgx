@@ -6314,6 +6314,7 @@ impl Host {
                     self.draw()?;
                 }
             }
+            WindowEvent::Resized(size) if size.width == 0 || size.height == 0 => {}
             WindowEvent::Resized(size) => {
                 #[cfg(target_os = "macos")]
                 {
