@@ -38,6 +38,59 @@ pub enum Reply {
     Later(Pin<Box<dyn Future<Output = String>>>),
 }
 
+/// What devtools ask of an app that runs no Luau script: a host that draws
+/// zgx from a program of its own (another language's runtime, a Rust
+/// view tree) answers for that program. Every method has a default that
+/// says nothing, so a host answers only what it knows.
+pub trait NativeApp {
+    /// The program's named states, each value as JSON (`state`).
+    fn states(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// Sets the state `name` to `json` (`set`).
+    fn set_state(&self, name: &str, json: &str) -> Result<(), String> {
+        let _ = json;
+        Err(format!("no state named `{name}` can be set in this app"))
+    }
+    /// Runs the program's command `id`, as its menu item or shortcut does;
+    /// false when it has none (`command`).
+    fn run_command(&self, id: &str) -> bool {
+        let _ = id;
+        false
+    }
+    /// What went wrong in the program, oldest first (`errors`).
+    fn errors(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// The program's reloads, oldest first, a line each (`reloads`).
+    fn reloads(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// What the program holds, added to `report` (`memory`).
+    fn memory(&self, report: &mut zgx::memory::Report) {
+        let _ = report;
+    }
+    /// The platform's clipboard, for `clipboard` and the keys that copy
+    /// and paste.
+    fn platform(&self) -> Option<PlatformService> {
+        None
+    }
+}
+
+/// Whose program a session describes: a Luau script's, or a native
+/// host's.
+#[derive(Clone)]
+enum App {
+    Script(ScriptHost),
+    Native(Rc<dyn NativeApp>),
+}
+
+/// The framework's last issues (`zgx::issues`), for a native app: a script
+/// host keeps its own.
+type HeardIssues = Rc<std::cell::RefCell<VecDeque<(zgx::issues::IssueKind, String)>>>;
+
+const NO_SCRIPT: &str = "this app runs no Luau script";
+
 /// A running app as devtools see it: its window's interface, its view and
 /// its script host.
 #[derive(Clone)]
@@ -45,7 +98,8 @@ pub struct Session(Rc<Parts>);
 struct Parts {
     ui: zgx::widgets::WeakUi,
     handle: ViewHandle,
-    host: ScriptHost,
+    app: App,
+    heard: Option<(HeardIssues, zgx::issues::IssueListener)>,
     inspector: Option<Inspector>,
     /// Marks (`mark`): each name's last frame then, to read frames after.
     marks: std::cell::RefCell<std::collections::HashMap<String, u64>>,
@@ -872,10 +926,61 @@ impl Session {
         Self(Rc::new(Parts {
             ui: ui.downgrade(),
             handle,
-            host: host.clone(),
+            app: App::Script(host.clone()),
+            heard: None,
             inspector,
             marks: Default::default(),
         }))
+    }
+
+    /// The session of a window whose interface a native host builds
+    /// (`handle`, its root view), the program answering for itself through
+    /// `app`: what a Luau script would say of its states, errors, commands
+    /// and reloads.
+    pub fn native(
+        ui: &Ui,
+        handle: ViewHandle,
+        app: Rc<dyn NativeApp>,
+        inspector: Option<Inspector>,
+    ) -> Self {
+        ui.set_assistive_technology(true);
+        if let Some(inspector) = &inspector {
+            inspector.set_warnings(true);
+        }
+        zgx::trace::set_enabled(true);
+        let heard: HeardIssues = Rc::default();
+        let log = heard.clone();
+        let listener = zgx::issues::on_issue_kind(&ui.runtime, move |kind, issue| {
+            let mut log = log.borrow_mut();
+            if log.len() == 16 {
+                log.pop_front();
+            }
+            log.push_back((kind, issue.to_string()));
+        });
+        Self(Rc::new(Parts {
+            ui: ui.downgrade(),
+            handle,
+            app: App::Native(app),
+            heard: Some((heard, listener)),
+            inspector,
+            marks: Default::default(),
+        }))
+    }
+
+    /// The script host, or why there is none.
+    fn script(&self) -> Result<&ScriptHost, String> {
+        match &self.0.app {
+            App::Script(host) => Ok(host),
+            App::Native(_) => Err(NO_SCRIPT.to_string()),
+        }
+    }
+
+    /// The platform's clipboard, whoever holds it.
+    fn platform(&self) -> Option<PlatformService> {
+        match &self.0.app {
+            App::Script(host) => host.0.platform.borrow().clone(),
+            App::Native(app) => app.platform(),
+        }
     }
 
     /// The answer to one request (a JSON object, a line). With `window`
@@ -1004,7 +1109,10 @@ impl Session {
                     lua_only: flag("lua_only"),
                     since_mark: flag("since_mark"),
                 };
-                let report = self.0.host.gc_report(&query);
+                let report = match &self.0.app {
+                    App::Script(host) => host.gc_report(&query),
+                    App::Native(_) => Vec::new(),
+                };
                 let mb = |bytes: usize| format!("{:.2} MB", bytes as f64 / 1_048_576.);
                 let kb = |bytes: u64| format!("{:.1} KB", bytes as f64 / 1024.);
                 let mut lines = Vec::new();
@@ -1178,10 +1286,18 @@ impl Session {
             "state" => {
                 let only = text("name");
                 let full = field("full").is_some_and(|v| v.truthy());
-                let states: Vec<_> = self
-                    .0
-                    .host
-                    .states()
+                let all: Vec<(String, Value)> = match &self.0.app {
+                    App::Script(host) => host.states(),
+                    App::Native(app) => app
+                        .states()
+                        .into_iter()
+                        .map(|(name, json)| {
+                            let value = Value::from_json(&json).unwrap_or_else(|| Value::from(json.as_str()));
+                            (name, value)
+                        })
+                        .collect(),
+                };
+                let states: Vec<_> = all
                     .into_iter()
                     .filter(|(name, _)| {
                         only.as_ref()
@@ -1215,7 +1331,10 @@ impl Session {
             "set" => (|| {
                 let name = text("name").ok_or("set takes a `name`")?;
                 let value = field("value").unwrap_or(Value::Nil);
-                self.0.host.set_state(&name, value)?;
+                match &self.0.app {
+                    App::Script(host) => host.set_state(&name, value)?,
+                    App::Native(app) => app.set_state(&name, &value.to_json())?,
+                }
                 Ok((format!("{name} set"), Value::Nil))
             })(),
             "click" => reach(&ui).map(|(node, b)| {
@@ -1394,7 +1513,7 @@ impl Session {
                     repeat: false,
                 });
                 if !taken.default_prevented
-                    && let Some(platform) = self.0.host.0.platform.borrow().clone()
+                    && let Some(platform) = self.platform()
                 {
                     ui.clipboard_shortcut(&key, modifiers, &*platform.0);
                 }
@@ -1438,23 +1557,33 @@ impl Session {
             }),
             "command" => (|| {
                 let id = text("id").ok_or("command takes an `id`")?;
-                if self.0.host.run_command(&id) {
+                let ran = match &self.0.app {
+                    App::Script(host) => host.run_command(&id),
+                    App::Native(app) => app.run_command(&id),
+                };
+                if ran {
                     Ok((format!("ran {id}"), Value::Nil))
                 } else {
                     Err(format!("no command `{id}`"))
                 }
             })(),
             "errors" => {
-                let host = &self.0.host;
                 let mut lines = Vec::new();
-                for (what, message) in [
-                    ("error", host.error().with_untracked(Clone::clone)),
-                    ("types", host.type_errors().with_untracked(Clone::clone)),
-                    ("lint", host.lint_findings().with_untracked(Clone::clone)),
-                    ("notice", host.notice_shown()),
-                ] {
-                    if let Some(message) = message {
-                        lines.push(format!("{what}: {message}"));
+                match &self.0.app {
+                    App::Script(host) => {
+                        for (what, message) in [
+                            ("error", host.error().with_untracked(Clone::clone)),
+                            ("types", host.type_errors().with_untracked(Clone::clone)),
+                            ("lint", host.lint_findings().with_untracked(Clone::clone)),
+                            ("notice", host.notice_shown()),
+                        ] {
+                            if let Some(message) = message {
+                                lines.push(format!("{what}: {message}"));
+                            }
+                        }
+                    }
+                    App::Native(app) => {
+                        lines.extend(app.errors().into_iter().map(|error| format!("error: {error}")));
                     }
                 }
                 // As laid out now: a scroll's frames are checked only now and
@@ -1469,7 +1598,12 @@ impl Session {
                     lines.push(format!("layout: {warning}"));
                 }
                 // What the framework said (`zgx::issues`), by kind.
-                for (kind, issue) in host.issues() {
+                let issues = match (&self.0.app, &self.0.heard) {
+                    (App::Script(host), _) => host.issues(),
+                    (App::Native(_), Some((heard, _))) => heard.borrow().iter().cloned().collect(),
+                    (App::Native(_), None) => Vec::new(),
+                };
+                for (kind, issue) in issues {
                     lines.push(format!("{}: {issue}", kind.name()));
                 }
                 let text = if lines.is_empty() {
@@ -1480,11 +1614,16 @@ impl Session {
                 Ok((text, Value::Nil))
             }
             "elements" => {
-                let report = self.0.host.elements(&ui, &self.0.handle);
-                Ok((report.to_text(), report.to_value()))
+                self.script().map(|host| {
+                    let report = host.elements(&ui, &self.0.handle);
+                    (report.to_text(), report.to_value())
+                })
             }
             "contributions" => {
-                let reports = self.0.host.contributions();
+                let reports = match &self.0.app {
+                    App::Script(host) => host.contributions(),
+                    App::Native(_) => Vec::new(),
+                };
                 let text = match reports.is_empty() {
                     true => "none".to_string(),
                     false => reports
@@ -1523,8 +1662,7 @@ impl Session {
             }
             "lint" => (|| {
                 let path = self
-                    .0
-                    .host
+                    .script()?
                     .script_path()
                     .ok_or("the app has no script file to lint")?;
                 let dir = path.parent().map(PathBuf::from).unwrap_or(path);
@@ -1654,7 +1792,20 @@ impl Session {
                 Ok::<_, String>((text, data))
             })(),
             "reloads" => {
-                let reports = self.0.host.reload_report();
+                let host = match &self.0.app {
+                    App::Script(host) => host.clone(),
+                    App::Native(app) => {
+                        let lines = app.reloads();
+                        let text = if lines.is_empty() {
+                            "no reloads yet".to_string()
+                        } else {
+                            lines.join("\n")
+                        };
+                        let data = Value::List(lines.iter().map(|line| Value::from(line.as_str())).collect::<Vec<_>>().into());
+                        return Reply::Now(ok(text, data));
+                    }
+                };
+                let reports = host.reload_report();
                 if reports.is_empty() {
                     return Reply::Now(ok(
                         "no reloads recorded: the host records them while it watches its \
@@ -1664,7 +1815,7 @@ impl Session {
                     ));
                 }
                 // Paths as the app names them: beside its script.
-                let base = self.0.host.app_dir();
+                let base = host.app_dir();
                 let shown = |path: &std::path::Path| -> String {
                     base.as_deref()
                         .and_then(|base| path.strip_prefix(base).ok())
@@ -1815,7 +1966,7 @@ impl Session {
                 return Reply::Later(Box::pin(async move { session.wait(&request).await }));
             }
             "clipboard" => {
-                let platform = self.0.host.0.platform.borrow().clone();
+                let platform = self.platform();
                 let request = request.clone();
                 return Reply::Later(Box::pin(async move { clipboard(platform, &request).await }));
             }
@@ -1942,7 +2093,10 @@ impl Session {
                     };
                     ui.memory(&mut report);
                     zgx::trace::memory(&mut report);
-                    session.0.host.memory(&mut report);
+                    match &session.0.app {
+                        App::Script(host) => host.memory(&mut report),
+                        App::Native(app) => app.memory(&mut report),
+                    }
                     // Each layer by its node's `id` too, beside its `@n`.
                     let ids = session.0.handle.ids();
                     for line in report
@@ -2169,10 +2323,11 @@ impl Session {
         since: Option<u64>,
         until: Option<u64>,
     ) -> (String, Value) {
-        let names: std::collections::HashMap<usize, String> = self
-            .0
-            .host
-            .named_states()
+        let named = match &self.0.app {
+            App::Script(host) => host.named_states(),
+            App::Native(_) => Vec::new(),
+        };
+        let names: std::collections::HashMap<usize, String> = named
             .into_iter()
             .map(|(name, signal)| (signal.addr(), name))
             .collect();
