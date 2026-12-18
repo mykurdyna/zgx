@@ -6314,7 +6314,10 @@ impl Host {
                     self.draw()?;
                 }
             }
-            WindowEvent::Resized(size) if size.width == 0 || size.height == 0 => {}
+            WindowEvent::Resized(size)
+                if size.width == 0
+                    || size.height == 0
+                    || self.window.as_ref().and_then(|window| window.is_minimized()) == Some(true) => {}
             WindowEvent::Resized(size) => {
                 #[cfg(target_os = "macos")]
                 {
