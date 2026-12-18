@@ -91,6 +91,11 @@ type HeardIssues = Rc<std::cell::RefCell<VecDeque<(zgx::issues::IssueKind, Strin
 
 const NO_SCRIPT: &str = "this app runs no Luau script";
 
+/// The commands that act on the app as a person's input would.
+const DRIVES: &[&str] = &[
+    "click", "route", "hover", "drag", "files", "type", "key", "scroll", "replay",
+];
+
 /// A running app as devtools see it: its window's interface, its view and
 /// its script host.
 #[derive(Clone)]
@@ -1011,6 +1016,12 @@ impl Session {
         let Some(cmd) = text("cmd") else {
             return Reply::Now(failed("a request names its `cmd` (`help` lists them)"));
         };
+        // Driven, the app acts as if in front: its popups show and take the
+        // input sent them, as a person's click brings it forward. An agent's
+        // terminal is usually the window in front.
+        if DRIVES.contains(&cmd.as_str()) {
+            ui.set_app_active(true);
+        }
         ui.prepare_frame();
         let target = |ui: &Ui| -> Result<zgx::scene::NodeId, String> {
             let target = text("target").ok_or("this command takes a `target`")?;
