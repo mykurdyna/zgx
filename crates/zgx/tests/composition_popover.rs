@@ -296,3 +296,52 @@ fn virtual_row_disposal_removes_open_popover_scope_and_subscriptions() {
     assert_eq!(builds.get(), drops.get());
     assert!(ui.scene.borrow().children(ui.root()).is_empty());
 }
+
+/// The anchor a host lays over its trigger takes no pointer itself, so the
+/// press lands on the trigger under it. It is still a press on the trigger:
+/// its click closes the popover, rather than the press closing it and the
+/// click opening it again.
+#[test]
+fn a_press_on_the_trigger_under_the_anchor_leaves_closing_to_its_click() {
+    let mut ui = Ui::new(500., 400.);
+    let open = ui.signal(false);
+    let (toggled, seen) = (open.clone(), open.clone());
+    let view = ui.mount(
+        column().p(20.).child(
+            div()
+                .relative()
+                .size(80., 28.)
+                .child(button().id("trigger").size(80., 28.).on_click(move || {
+                    toggled.set(!toggled.get());
+                }))
+                .child(
+                    popover(
+                        "Details",
+                        open,
+                        div().absolute().top(0.).left(0.).right(0.).bottom(0.),
+                    )
+                    .size(100., 80.)
+                    .anchor_over_trigger()
+                    .child("Inside"),
+                ),
+        ),
+    );
+    ui.prepare_frame();
+    let bounds = ui.scene.borrow().bounds(view.find("trigger").unwrap());
+    let (x, y) = (bounds.x + 10., bounds.y + 10.);
+    let button = PointerButton::Primary;
+    for opened in [true, false, true] {
+        ui.dispatch(InputEvent::PointerMove { x, y });
+        ui.dispatch(InputEvent::PointerDown { x, y, button });
+        ui.prepare_frame();
+        ui.dispatch(InputEvent::PointerUp { x, y, button });
+        ui.prepare_frame();
+        assert_eq!(seen.get(), opened);
+    }
+    ui.dispatch(InputEvent::PointerDown {
+        x: 450.,
+        y: 350.,
+        button,
+    });
+    assert!(!seen.get(), "a press elsewhere still closes it");
+}

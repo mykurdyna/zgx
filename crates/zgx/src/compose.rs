@@ -646,6 +646,8 @@ pub(crate) struct Rare {
     /// `View::active_descendant`: the id of the item it is on.
     active_descendant: Option<Box<dyn Fn() -> Option<String>>>,
     dismiss_backdrop: Option<bool>,
+    /// `View::anchor_over_trigger`: the anchor only marks where the trigger is.
+    anchor_over_trigger: bool,
     /// `View::on_dismiss`: runs as the person closes a modal or popover.
     on_dismiss: Option<Rc<dyn Fn()>>,
     /// Where an overlay opens and a submenu's own trigger row: boxed, as
@@ -912,6 +914,7 @@ impl Rare {
         if self.dismiss_backdrop.is_some() {
             inner.dismiss_backdrop = self.dismiss_backdrop;
         }
+        inner.anchor_over_trigger |= self.anchor_over_trigger;
         if self.on_dismiss.is_some() {
             inner.on_dismiss = self.on_dismiss;
         }
@@ -1358,6 +1361,14 @@ impl View {
     /// Configure whether clicking outside a modal or popover panel dismisses it.
     pub fn dismiss_on_backdrop(mut self, enabled: bool) -> Self {
         self.rare_mut().dismiss_backdrop = Some(enabled);
+        self
+    }
+    /// A popover whose anchor is laid over its trigger rather than being it
+    /// (a host placing the two side by side): what shares the popover's parent
+    /// is the trigger. A press there leaves the popover to the trigger's own
+    /// click, instead of closing it for the click to open again.
+    pub fn anchor_over_trigger(mut self) -> Self {
+        self.rare_mut().anchor_over_trigger = true;
         self
     }
     /// Runs as the person closes a modal (Escape, or a press on the
@@ -7516,6 +7527,7 @@ fn mount_portal_panel(
     let mut rare = view.rare.as_mut();
     let dismiss_backdrop = rare.as_mut().and_then(|r| r.dismiss_backdrop.take());
     let on_dismiss = rare.as_mut().and_then(|r| r.on_dismiss.take());
+    let over_trigger = rare.as_ref().is_some_and(|r| r.anchor_over_trigger);
     let dismiss_backdrop = dismiss_backdrop.unwrap_or(!is_submenu);
     let (placement, modal_placement, autofocus, over, arrow) = rare
         .and_then(|r| r.portal.take())
@@ -7760,10 +7772,14 @@ fn mount_portal_panel(
     // A popover closes on a press outside it (in the window, in a parent
     // popover's panel), and the press goes on to what it lands on.
     if let Some(anchor) = anchor.filter(|_| dismiss_backdrop && !is_menu && !keeps_focus) {
+        let trigger = over_trigger
+            .then(|| ui.scene.borrow().parent(owner))
+            .flatten()
+            .unwrap_or(anchor);
         crate::compose_popover::mount_dismissing(
             ui,
             owner,
-            anchor,
+            trigger,
             panel,
             portal.overlay,
             open_signal.clone(),
