@@ -2388,7 +2388,7 @@ struct Host {
     /// remain no-ops.
     native_size: Option<PhysicalSize<u32>>,
     /// What the window last showed, and its scale, for `Ui::snapshot`.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     shown: std::rc::Rc<std::cell::RefCell<Option<(zgx_gpu::ShownFrame, f64)>>>,
     /// The next frame repaints the whole window, and its popups.
     force: bool,
@@ -2762,10 +2762,10 @@ impl Host {
         ui.input.set_spring_delay(spring_delay());
         // Pictures of what the window showed (`Ui::snapshot`): a region of
         // its last frame, read when asked.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let shown: std::rc::Rc<std::cell::RefCell<Option<(zgx_gpu::ShownFrame, f64)>>> =
             std::rc::Rc::default();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             let shown = shown.clone();
             ui.on_snapshot(move |rect, max_width| {
@@ -2776,6 +2776,9 @@ impl Host {
                 let (w, h) = (w as usize, h as usize);
                 crate::thumbnail::image(&bgra, w, h, w * 4, max_width as usize)
             });
+        }
+        #[cfg(target_os = "macos")]
+        {
             // A popup is in a surface of its own, past the window or not.
             let frames = popups.frames();
             ui.on_popup_snapshot(move |root, rect, max_width| {
@@ -2955,7 +2958,7 @@ impl Host {
             pointer_scale: (1., 1.),
             display_scale: 1.,
             native_size: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             shown,
             force: true,
             held_damage: FrameDamage::default(),
@@ -4163,6 +4166,14 @@ impl Host {
                 // Commits the transaction (macOS; elsewhere there is none).
                 #[allow(dropping_copy_types)]
                 drop(transaction);
+                // What it shows now, for `Ui::snapshot`: the swap chain's
+                // buffer just presented.
+                #[cfg(windows)]
+                {
+                    *self.shown.borrow_mut() = renderer
+                        .shown_frame()
+                        .map(|frame| (frame, self.scale_factor));
+                }
                 #[cfg(target_os = "macos")]
                 {
                     self.presented_at = Some(std::time::Instant::now());

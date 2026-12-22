@@ -102,6 +102,10 @@ pub(crate) struct Chain {
     whole: bool,
     /// Its buffers were handed out (`buffers`): a new size needs `resize`.
     wrapped: bool,
+    /// Counts the times its buffers were let go of (`release`, and the
+    /// chain's end): a frame read later (`ShownFrame`) reads only a buffer
+    /// still held, its count unchanged since.
+    released: std::sync::Arc<std::sync::atomic::AtomicU64>,
     // Kept alive while the swap chain is shown.
     _visual: IDCompositionVisual,
     _target: IDCompositionTarget,
@@ -227,6 +231,7 @@ impl Chain {
                 waitable,
                 whole: true,
                 wrapped: false,
+                released: Default::default(),
                 _visual: visual,
                 _target: target,
                 _dcomp: dcomp,
@@ -336,6 +341,8 @@ impl Chain {
     /// exception that ends the process when a buffer is released after its
     /// swap chain.
     pub fn release(&self, buffers: impl IntoIterator<Item = Buffer>) {
+        self.released
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for buffer in buffers {
             buffer.texture.destroy();
         }
@@ -478,6 +485,12 @@ impl Chain {
             }
         }
     }
+    /// How many times its buffers were let go of so far, and the count
+    /// itself, for a frame read later to tell its buffer still stands.
+    pub fn released(&self) -> (std::sync::Arc<std::sync::atomic::AtomicU64>, u64) {
+        let count = self.released.load(std::sync::atomic::Ordering::Relaxed);
+        (self.released.clone(), count)
+    }
     /// For `ZGX_PRESENT_LOG`'s frame statistics.
     pub fn swap_chain(&self) -> &IDXGISwapChain3 {
         &self.swap_chain
@@ -486,6 +499,8 @@ impl Chain {
 
 impl Drop for Chain {
     fn drop(&mut self) {
+        self.released
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.wait_idle();
         // SAFETY: The swap chain's waitable, closed once.
         let _ = unsafe { CloseHandle(self.waitable) };

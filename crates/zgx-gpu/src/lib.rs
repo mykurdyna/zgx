@@ -21213,6 +21213,28 @@ impl GpuRenderer {
             over: self.over_frames(),
         })
     }
+    /// The swap chain buffer the window shows now, to read a region of
+    /// later (`ShownFrame::read`): what the window last showed. It is not
+    /// drawn into while shown; take a new one after each frame. `None` for
+    /// frames Direct3D 11 draws, or presented through wgpu's own surface
+    /// (`ZGX_DXGI_PRESENT=0`).
+    #[cfg(windows)]
+    pub fn shown_frame(&self) -> Option<ShownFrame> {
+        #[cfg(d3d11)]
+        if self.d3d11.is_some() {
+            return None;
+        }
+        let present = self.layer_present.as_ref()?;
+        let (buffer, _) = present.buffers.get(present.shown?)?;
+        let (released, held) = present.chain.as_ref()?.released();
+        Some(ShownFrame {
+            texture: buffer.texture.clone(),
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            released,
+            held,
+        })
+    }
     /// Diagnostics: split each frame drawn with Metal directly at its
     /// backdrop blur's passes (reduce, across, down), each committed on its
     /// own, for `debug_take_pass_times`. Off by default; it adds a command
@@ -22805,6 +22827,91 @@ impl ShownFrame {
         let (w, h, mut pixels) = read?;
         for over in &self.over {
             over.draw(&mut pixels, (x as i32, y as i32), (w as i32, h as i32));
+        }
+        Some((w, h, pixels))
+    }
+}
+/// A frame a window showed (`GpuRenderer::shown_frame`): the swap chain
+/// buffer it was presented from, readable while the chain still holds that
+/// buffer. Holding it keeps no buffer from a resize: once the chain lets go
+/// of its buffers, `read` gives `None`.
+#[cfg(windows)]
+pub struct ShownFrame {
+    texture: wgpu::Texture,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    /// The chain's count of buffers let go of (`dxgi_present::Chain::released`),
+    /// and what it was when this frame was shown.
+    released: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    held: u64,
+}
+#[cfg(windows)]
+impl ShownFrame {
+    /// The region `x, y, width, height` (pixels, from its top left, clipped
+    /// to it) as premultiplied BGRA rows, with its size; `None` for a region
+    /// outside it, or a buffer the chain let go of since. Copied on the GPU
+    /// to a buffer read here; the buffer goes back to the state the
+    /// compositor reads it in.
+    pub fn read(&self, x: u32, y: u32, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
+        if self.released.load(std::sync::atomic::Ordering::Relaxed) != self.held {
+            return None;
+        }
+        let w = width.min(self.texture.width().saturating_sub(x));
+        let h = height.min(self.texture.height().saturating_sub(y));
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let stride = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shown frame read"),
+            size: u64::from(stride) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        // Presented, a buffer is in the common state the compositor reads.
+        encoder.transition_resources(
+            std::iter::empty(),
+            std::iter::once(wgpu::TextureTransition {
+                texture: &self.texture,
+                selector: None,
+                state: wgpu::TextureUses::PRESENT,
+            }),
+        );
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer.map_async(wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        rx.recv().ok()?.ok()?;
+        let mapped = buffer.get_mapped_range(..);
+        let row = w as usize * 4;
+        let mut pixels = Vec::with_capacity(row * h as usize);
+        for read in mapped.chunks(stride as usize) {
+            pixels.extend_from_slice(&read[..row]);
         }
         Some((w, h, pixels))
     }
