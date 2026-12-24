@@ -257,6 +257,10 @@ name = "d3d12_validation"
 name = "device_loss"
 
 [[test]]
+name = "cleartype"
+path = "tests/cleartype.rs"
+
+[[test]]
 name = "font_smoothing"
 
 [[test]]

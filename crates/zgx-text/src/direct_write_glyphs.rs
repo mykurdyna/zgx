@@ -72,6 +72,56 @@ thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
 }
 
+/// The order the screen's subpixels run in where Windows draws its own text
+/// with ClearType (`text::cleartype`), asked once: none where the user
+/// turned font smoothing or ClearType off, or on a screen without rows of
+/// subpixels.
+pub(crate) fn system_subpixels() -> Option<crate::text::Subpixels> {
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_PIXEL_GEOMETRY_BGR, DWRITE_PIXEL_GEOMETRY_FLAT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FE_FONTSMOOTHINGCLEARTYPE, SPI_GETFONTSMOOTHING, SPI_GETFONTSMOOTHINGTYPE,
+        SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    static SUBPIXELS: std::sync::OnceLock<Option<crate::text::Subpixels>> =
+        std::sync::OnceLock::new();
+    let setting = |action: SYSTEM_PARAMETERS_INFO_ACTION| {
+        let mut value = 0u32;
+        // SAFETY: both settings are written as 32 bits, into a local alive
+        // through the call.
+        unsafe {
+            SystemParametersInfoW(
+                action,
+                0,
+                Some(std::ptr::from_mut(&mut value).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        }
+        .is_ok()
+        .then_some(value)
+    };
+    *SUBPIXELS.get_or_init(|| {
+        if setting(SPI_GETFONTSMOOTHING)? == 0
+            || setting(SPI_GETFONTSMOOTHINGTYPE)? != FE_FONTSMOOTHINGCLEARTYPE
+        {
+            return None;
+        }
+        // SAFETY: the factory and its parameters are COM objects owned here.
+        let (geometry, level) = unsafe {
+            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+            let params = factory.CreateRenderingParams().ok()?;
+            (params.GetPixelGeometry(), params.GetClearTypeLevel())
+        };
+        match geometry {
+            _ if level <= 0. => None,
+            DWRITE_PIXEL_GEOMETRY_FLAT => None,
+            DWRITE_PIXEL_GEOMETRY_BGR => Some(crate::text::Subpixels::Bgr),
+            _ => Some(crate::text::Subpixels::Rgb),
+        }
+    })
+}
+
 /// The faces kept between glyphs let go, for an app at rest. The factory
 /// stays.
 pub(crate) fn rest() {
@@ -397,17 +447,33 @@ fn draw(
             let mut rgb = vec![0u8; w * h * 3];
             analysis.CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut rgb)?;
             // Each pixel's three subpixels' mean, as Skia's `RGBToA8`.
-            let data = (rgb.as_chunks::<3>().0.iter())
-                .map(|&[r, g, b]| ((u16::from(r) + u16::from(g) + u16::from(b)) / 3) as u8)
-                .collect();
-            Ok(Some((bounds, w, h, data)))
+            let mean = |&[r, g, b]: &[u8; 3]| ((u16::from(r) + u16::from(g) + u16::from(b)) / 3) as u8;
+            let pixels = rgb.as_chunks::<3>().0.iter();
+            let clear = crate::text::cleartype();
+            let data: Vec<u8> = match clear {
+                Some(order) => pixels
+                    .flat_map(|pixel| {
+                        let [r, g, b] = *pixel;
+                        let a = mean(pixel);
+                        match order {
+                            crate::text::Subpixels::Rgb => [r, g, b, a],
+                            crate::text::Subpixels::Bgr => [b, g, r, a],
+                        }
+                    })
+                    .collect(),
+                None => pixels.map(mean).collect(),
+            };
+            Ok(Some((bounds, w, h, clear.is_some(), data)))
         })
     };
     // The run's face reference, given back.
     drop(std::mem::ManuallyDrop::into_inner(run.fontFace));
-    let (bounds, w, h, data) = drawn.ok()??;
+    let (bounds, w, h, clear, data) = drawn.ok()??;
     let mut image = SwashImage::new();
-    image.content = SwashContent::Mask;
+    image.content = match clear {
+        true => SwashContent::SubpixelMask,
+        false => SwashContent::Mask,
+    };
     image.placement = Placement {
         left: bounds.left,
         top: -bounds.top,

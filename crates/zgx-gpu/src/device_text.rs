@@ -421,7 +421,7 @@ impl GpuRenderer {
         let (x, y) = self.atlas_cell(p.width, p.height, |rgba| {
             let row_start = |row: u32| ((row + 1) * cell_width + 1) as usize * 4;
             match image.content {
-                SwashContent::Color => {
+                SwashContent::Color | SwashContent::SubpixelMask => {
                     let bytes = p.width as usize * 4;
                     for (row, texels) in image.data.chunks_exact(bytes).enumerate() {
                         let start = row_start(row as u32);
@@ -448,6 +448,7 @@ impl GpuRenderer {
             left: p.left,
             top: p.top,
             color: matches!(image.content, SwashContent::Color),
+            subpixel: matches!(image.content, SwashContent::SubpixelMask),
         };
         self.entries.insert(atlas_key, Some(entry));
         stats.glyph_uploads += 1;

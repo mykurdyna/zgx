@@ -8,9 +8,12 @@ struct Out { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32>, @
 // edge blends to a faint grey on a dark ground, thin beside the system's text,
 // where near-black text on white reads as it is. Worked out once a quad.
 fn firmness(options_y:f32, text:vec3<f32>)->f32 {
- if options_y<1.1||options_y>1.5 {return 0.;}
+ if options_y<1.1||options_y>1.28 {return 0.;}
  return saturate(dot(text,vec3(.2126,.7152,.0722))*2.);
 }
+// A texel's colours: a ClearType glyph's (`SUBPIXEL_GLYPH`, 1.3) are its
+// subpixels' coverage, not colours, so white here, its alpha their mean.
+fn texel_rgb(options_y:f32, rgb:vec3<f32>)->vec3<f32> { return select(rgb,vec3(1.),options_y>1.28&&options_y<1.5); }
 // Its curve: `a*(k+1)/(a*k+1)` to within 0.03 of coverage, the same on average,
 // with no division: a software rasterizer runs this for every glyph's every
 // pixel.
@@ -223,7 +226,7 @@ fn shade_texel(input:Out, given:vec4<f32>, has_texel:bool, tiles:bool)->vec4<f32
  if v.options.y>0.5 {
    var tex=given; if !has_texel {tex=textureSampleBias(atlas,tex_sampler,v.uv,-.5);}
    if v.options.y>1.5 {premultiplied=true; rgb=color.rgb*tex.rgb*color.a; color.a=color.a*tex.a;}
-   else {color=vec4(color.rgb*tex.rgb,color.a*firm(tex.a,firmness(v.options.y,color.rgb)));}
+   else {color=vec4(color.rgb*texel_rgb(v.options.y,tex.rgb),color.a*firm(tex.a,firmness(v.options.y,color.rgb)));}
  }
  if v.options.x>0. {let distance=min(v.point-v.fade.xy,v.fade.xy+v.fade.zw-v.point); let f=saturate(min(distance.x,distance.y)/v.options.x); color.a*=f; scale*=f;}
  // Rounded clips and `fade_edges` around it (see `Region`).
@@ -258,7 +261,7 @@ struct Basic { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32>,
 // Straight samples: colour.rgb * tex.rgb * (colour.a * tex.a). Premultiplied
 // ones already carry tex.a in tex.rgb: colour.rgb * tex.rgb * colour.a.
 fn basic(v:Basic)->vec4<f32> {
- if v.texture>0.5 {let tex=textureSampleBias(atlas,tex_sampler,v.uv,-.5); let a=v.color.a*firm(tex.a,v.firmness); return vec4(v.color.rgb*tex.rgb*select(a,v.color.a,v.texture>1.5),a);}
+ if v.texture>0.5 {let tex=textureSampleBias(atlas,tex_sampler,v.uv,-.5); let a=v.color.a*firm(tex.a,v.firmness); return vec4(v.color.rgb*texel_rgb(v.texture,tex.rgb)*select(a,v.color.a,v.texture>1.5),a);}
  return vec4(v.color.rgb*v.color.a,v.color.a);
 }
 @fragment fn fs_basic(v:Basic)->@location(0) vec4<f32> { return basic(v); }

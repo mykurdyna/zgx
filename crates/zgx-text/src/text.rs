@@ -95,9 +95,38 @@ pub fn glyph_coverage<'a, S: std::hash::BuildHasher>(
         None => Cow::Owned(drawn(swash, fonts, plain)?),
     };
     let level = ((key.flags & cosmic_text::CacheKeyFlags::SMOOTHING).bits() >> 6) as u8;
-    let contrast = (coverage.content == cosmic_text::SwashContent::Mask)
+    let contrast = (coverage.content != cosmic_text::SwashContent::Color)
         .then(|| chrome_contrast_table(level, platform));
     Some((coverage, contrast))
+}
+/// The order a screen's subpixels run in, for ClearType (`cleartype`).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Subpixels {
+    Rgb,
+    Bgr,
+}
+/// What `set_cleartype` was last given.
+static CLEARTYPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether glyphs drawn from now on are ClearType's on Windows, where the
+/// system draws its own text so: each keeps its red, green and blue
+/// coverage, blended apart over an opaque window. Off by default, which is
+/// Chrome's greyscale. Set before the first text is drawn: a glyph already
+/// in an atlas stays as it is.
+pub fn set_cleartype(on: bool) {
+    CLEARTYPE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+/// The subpixels glyphs are drawn for: None for greyscale (`set_cleartype`
+/// off, another system, or ClearType turned off in Windows).
+#[doc(hidden)]
+pub fn cleartype() -> Option<Subpixels> {
+    if !CLEARTYPE.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    return crate::direct_write_glyphs::system_subpixels();
+    #[cfg(not(target_os = "windows"))]
+    None
 }
 /// The most glyphs' coverage `glyph_image` keeps for their other classes:
 /// a few hundred kilobytes of small masks.
@@ -544,7 +573,7 @@ pub fn glyph_image_transformed(
         .or_else(|| swash.get_image_transformed(fonts, key, matrix, offset))
         .map(|mut image| {
             let level = ((key.flags & cosmic_text::CacheKeyFlags::SMOOTHING).bits() >> 6) as u8;
-            if image.content == cosmic_text::SwashContent::Mask {
+            if image.content != cosmic_text::SwashContent::Color {
                 for a in &mut image.data {
                     *a = chrome_contrast(*a, level, ChromeText::Windows);
                 }

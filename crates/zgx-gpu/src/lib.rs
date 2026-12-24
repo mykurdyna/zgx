@@ -925,6 +925,10 @@ enum Shading {
     Full,
     /// Colour, or colour times a texture sample: `basic`.
     Basic,
+    /// ClearType glyphs (`SUBPIXEL_GLYPH`) and flat quads, plain, into the
+    /// window's own opaque target: `fs_subpixel`, red, green and blue
+    /// blended apart (dual-source); `basic` where the device can't.
+    Subpixel,
     /// An opaque flat colour: `basic` without blending, which reads every
     /// pixel it writes. Same pixels.
     Opaque,
@@ -1035,6 +1039,8 @@ struct QuadPipelines {
     plain_clear: std::cell::OnceCell<wgpu::RenderPipeline>,
     basic: std::cell::OnceCell<wgpu::RenderPipeline>,
     basic_clear: std::cell::OnceCell<wgpu::RenderPipeline>,
+    /// The ClearType glyphs' pipeline, made when first drawn (`subpixel`).
+    subpixel: std::cell::OnceCell<Option<wgpu::RenderPipeline>>,
     /// `Shading::Full`'s (`Stage::Full`), and that of a shading whose own
     /// pipeline isn't there.
     full: std::cell::OnceCell<wgpu::RenderPipeline>,
@@ -1087,6 +1093,10 @@ impl QuadPipelines {
             | Shading::Continuous => (&self.full, Stage::Full, Some(OVER)),
             Shading::Basic => (&self.basic, Stage::Basic, Some(OVER)),
             Shading::Opaque => (&self.basic_clear, Stage::Basic, None),
+            Shading::Subpixel => match self.subpixel() {
+                Some(pipeline) => return pipeline,
+                None => (&self.basic, Stage::Basic, Some(OVER)),
+            },
             Shading::Polyline => return &self.polylines().pipeline,
             Shading::SourceIn => (&self.source_in, Stage::Full, Some(SOURCE_IN)),
             Shading::Behind => (&self.behind, Stage::Full, Some(BEHIND)),
@@ -1105,6 +1115,31 @@ impl QuadPipelines {
                 stage,
             )
         })
+    }
+    /// The ClearType glyphs' pipeline (`Shading::Subpixel`): draw.wgsl and
+    /// subpixel.wgsl in a module with dual-source blending, which only a
+    /// device with the feature takes. None without it.
+    fn subpixel(&self) -> Option<&wgpu::RenderPipeline> {
+        self.subpixel
+            .get_or_init(|| {
+                let device = &self.device;
+                if !device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
+                    return None;
+                }
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("cleartype glyphs"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        format!(
+                            "enable dual_source_blending;\n{}\n{}",
+                            include_str!("draw.wgsl"),
+                            include_str!("subpixel.wgsl")
+                        )
+                        .into(),
+                    ),
+                });
+                Some(subpixel_pipeline(device, &module, &self.layout))
+            })
+            .as_ref()
     }
     /// What a launch's context made ahead, into the cells (once; a cell
     /// filled already keeps its own).
@@ -2029,6 +2064,10 @@ const SHARP_TEXT_BELOW: f32 = 2.;
 /// A glyph quad's `options.y` below `SHARP_TEXT_BELOW`: a mask whose coverage
 /// `draw.wgsl` firms by its colour (`firm`).
 const FIRM_GLYPH: f32 = 1.25;
+/// A ClearType glyph quad's `options.y` (`AtlasEntry::subpixel`): `fs_subpixel`
+/// blends its red, green and blue apart (`Shading::Subpixel`); any other
+/// pipeline draws it greyscale by their mean (`texel_rgb`).
+const SUBPIXEL_GLYPH: f32 = 1.3;
 /// Whether a mask glyph's coverage is firmed at `scale` (`FIRM_GLYPH`):
 /// below `SHARP_TEXT_BELOW` where `FIRMS_GLYPHS` says. The GPU's
 /// quads (`glyph_texture`) and the software raster (`glyph_coverage`) both
@@ -2048,7 +2087,10 @@ const FIRMS_GLYPHS: bool = !cfg!(any(
 ));
 /// A glyph's `options.y`: straight alpha, firmed where `firms_glyphs` says
 /// if a mask (a colour glyph's own colours stay as they are).
-fn glyph_texture(color: bool, scale: f32) -> f32 {
+fn glyph_texture(color: bool, subpixel: bool, scale: f32) -> f32 {
+    if subpixel {
+        return SUBPIXEL_GLYPH;
+    }
     if !color && firms_glyphs(scale) {
         FIRM_GLYPH
     } else {
@@ -2944,6 +2986,9 @@ struct AtlasEntry {
     /// A colour glyph's (an emoji's): its texels its own colours, which the
     /// text's colour doesn't tint (`COLOR_GLYPH`).
     color: bool,
+    /// A ClearType glyph's: its texels red, green and blue coverage and
+    /// their mean (`SUBPIXEL_GLYPH`).
+    subpixel: bool,
 }
 /// `TextQuad::paint[2]` of a colour glyph's quad (`AtlasEntry::color`):
 /// placed white, with its text's alpha, so `basic`'s colour times texel
@@ -5154,6 +5199,9 @@ impl<'p> Picks<'p> {
             | Shading::Continuous => self.full,
             Shading::Basic => self.basic,
             Shading::Opaque => self.opaque,
+            Shading::Subpixel => self
+                .quads
+                .map_or(self.basic, |quads| quads.get(Shading::Subpixel)),
             // Its own beside the plain stage (`Stage::Plain`, a layer's
             // frames); single-pass presentation's, `fs_both`, draws a shadow's
             // corner tiles.
@@ -5230,6 +5278,7 @@ fn merged_shading(a: Shading, b: Shading) -> Option<Shading> {
         | Shading::ImageEffect
         | Shading::Polyline
         | Shading::SourceIn
+        | Shading::Subpixel
         | Shading::Behind => None,
     };
     Some(if cost(a)? >= cost(b)? { a } else { b })
@@ -6030,6 +6079,7 @@ impl GpuContext {
             full: Default::default(),
             basic: Default::default(),
             basic_clear: Default::default(),
+            subpixel: Default::default(),
             source_in: Default::default(),
             behind: Default::default(),
             texture_layout: texture_layout.clone(),
@@ -7270,7 +7320,7 @@ macro_rules! text_arm {
                                 .map_or([0.; 4], |rich| rgba(rich.runs()[glyph.run].color, 1.)),
                             paint: [
                                 0.,
-                                glyph_texture(a.color, $this.scale),
+                                glyph_texture(a.color, a.subpixel, $this.scale),
                                 if a.color { COLOR_GLYPH } else { 0. },
                                 0.,
                             ],
@@ -14463,11 +14513,18 @@ impl GpuRenderer {
                     let split = self.split_shading;
                     // A glyph's quad (`glyph_quad`) is plain unless faded or in a
                     // clip region, and textured: one shading for all of them.
-                    let glyphs =
-                        glyphs_alone.then_some(match item.effects.edge_fade != 0. || in_region {
+                    // ClearType's where no clip region shades it: none, or one
+                    // the text lies wholly inside (its quads left unmasked).
+                    let run = &quads[draw.start as usize..draw.end as usize];
+                    let unclipped = item.effects.edge_fade == 0.
+                        && (!in_region || run.iter().all(|quad| quad.mask[0] <= 0.));
+                    let glyphs = glyphs_alone.then_some(
+                        match item.effects.edge_fade != 0. || in_region {
+                            _ if unclipped && self.subpixel_glyphs(run) => Shading::Subpixel,
                             true => Shading::Full,
                             false => Shading::Basic,
-                        });
+                        },
+                    );
                     push_draw(
                         &mut draws, &quads, draw, split, polylines, self.scale, glyphs,
                     );
@@ -15052,6 +15109,7 @@ impl GpuRenderer {
                         | Shading::Blend
                         | Shading::FilterBlend(_)
                         | Shading::ImageEffect
+                        | Shading::Subpixel
                         | Shading::Continuous
                 )
             })
@@ -19699,20 +19757,10 @@ impl GpuRenderer {
                 }
                 SwashContent::SubpixelMask => {
                     let bytes = p.width as usize * 4;
-                    for (row, pixels) in image.data.chunks_exact(bytes).enumerate() {
+                    for (row, texels) in image.data.chunks_exact(bytes).enumerate() {
                         let start = row_start(row as u32);
-                        for (texel, pixel) in rgba[start..]
-                            .as_chunks_mut::<4>()
-                            .0
-                            .iter_mut()
-                            .zip(pixels.as_chunks::<4>().0)
-                        {
-                            texel.copy_from_slice(&[
-                                255,
-                                255,
-                                255,
-                                pixel[0].max(pixel[1]).max(pixel[2]),
-                            ]);
+                        for (texel, &a) in rgba[start..start + bytes].iter_mut().zip(texels) {
+                            *texel = contrast.map_or(a, |table| table[usize::from(a)]);
                         }
                     }
                 }
@@ -19734,10 +19782,31 @@ impl GpuRenderer {
             left: p.left,
             top: p.top,
             color: matches!(image.content, SwashContent::Color),
+            subpixel: matches!(image.content, SwashContent::SubpixelMask),
         };
         self.entries.insert(AtlasKey::from(key), Some(entry));
         stats.glyph_uploads += 1;
         Ok(Some(entry))
+    }
+    /// Whether `quads`, a text's glyphs alone, draw as ClearType's
+    /// (`Shading::Subpixel`): ClearType glyphs (and flat quads, its
+    /// underlines), into the window's own target, opaque, by a device that
+    /// blends two sources, outside Direct3D 11's frames.
+    fn subpixel_glyphs(&self, quads: &[Quad]) -> bool {
+        #[cfg(d3d11)]
+        if *crate::d3d11_frame::ENABLED {
+            return false;
+        }
+        !self.in_layer
+            && self.background.3 == 255
+            && self
+                .device
+                .features()
+                .contains(wgpu::Features::DUAL_SOURCE_BLENDING)
+            && quads.iter().any(|quad| quad.options[1] == SUBPIXEL_GLYPH)
+            && quads
+                .iter()
+                .all(|quad| quad.options[1] == SUBPIXEL_GLYPH || quad.options[1] < 0.5)
     }
     /// A shadowed text's quads up to its glyphs (its box and marks, from
     /// `start`, under its `own` clip) and its shadows' (`at` to `end`, under
@@ -19940,7 +20009,7 @@ impl GpuRenderer {
                         a.height as f32 / atlas,
                     ],
                     color: [0.; 4],
-                    paint: [0., glyph_texture(a.color, scale), 0., 0.],
+                    paint: [0., glyph_texture(a.color, a.subpixel, scale), 0., 0.],
                 });
             }
             let epoch = self.atlas_epoch;
@@ -20046,7 +20115,7 @@ impl GpuRenderer {
                 .map(|t| f32::from(t[3]))
                 .collect(),
             SwashContent::SubpixelMask => (image.data.as_chunks::<4>().0.iter())
-                .map(|t| f32::from(t[0].max(t[1]).max(t[2])))
+                .map(|t| f32::from(t[3]))
                 .collect(),
         };
         let blurred = blur_coverage(&coverage, (p.width, p.height), sigma as f32 / 8.);
@@ -23428,7 +23497,7 @@ fn glyph_quad(
         color,
         paint: [
             0.,
-            glyph_texture(a.color, scale),
+            glyph_texture(a.color, a.subpixel, scale),
             if a.color { COLOR_GLYPH } else { 0. },
             0.,
         ],
@@ -25157,6 +25226,57 @@ fn quad_pipeline(
             } else {
                 &targets[..1]
             },
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+/// The ClearType glyphs' pipeline (`Shading::Subpixel`): `basic`'s
+/// quads, `fs_subpixel` blending each subpixel by its own coverage, the
+/// second source: `color * coverage + target * (1 - coverage)`.
+fn subpixel_pipeline(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    let all = wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Float32x4,3=>Float32x4,4=>Float32x4,5=>Float32x4,6=>Float32x4,7=>Float32x4];
+    let attributes = [all[0], all[1], all[2], all[4]];
+    let blend = |src_factor, dst_factor| wgpu::BlendComponent {
+        src_factor,
+        dst_factor,
+        operation: wgpu::BlendOperation::Add,
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("cleartype glyphs"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_basic"),
+            compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: 128,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &attributes,
+            }],
+        },
+        primitive: QUAD_STRIP,
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_subpixel"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: FORMAT,
+                blend: Some(wgpu::BlendState {
+                    color: blend(wgpu::BlendFactor::Src1, wgpu::BlendFactor::OneMinusSrc1),
+                    alpha: blend(
+                        wgpu::BlendFactor::Src1Alpha,
+                        wgpu::BlendFactor::OneMinusSrc1Alpha,
+                    ),
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
         }),
         multiview_mask: None,
         cache: None,
