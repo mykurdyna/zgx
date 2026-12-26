@@ -1,6 +1,6 @@
 use zgx::{
     compose::prelude::*,
-    input::{InputEvent, Key, Modifiers},
+    input::{InputEvent, Key, Modifiers, PointerButton},
     widgets::Ui,
 };
 fn tab(ui: &mut Ui, shift: bool) {
@@ -194,6 +194,41 @@ fn focus_keeps_the_scroll_padding_clear() {
     tab(&mut ui, false);
     assert_eq!(ui.input.focused(), view.find("1"));
     assert_eq!(offset.get(), 20.);
+}
+
+#[test]
+fn a_press_on_a_button_the_view_cuts_off_clicks_it_where_it_is() {
+    let mut ui = Ui::new(400., 300.);
+    let offset = ui.signal(0.);
+    let clicks = ui.signal(0);
+    let view = ui.mount(
+        scroll(offset.clone())
+            .w(200.)
+            .h(100.)
+            .scroll_padding(zgx::scene::Insets {
+                bottom: 30.,
+                ..Default::default()
+            })
+            .children((0..6).map(|n| {
+                let clicks = clicks.clone();
+                button()
+                    .h(40.)
+                    .id(n.to_string())
+                    .on_click(move || {
+                        clicks.set(clicks.get() + 1);
+                    })
+            })),
+    );
+    // The third starts at 80: its top half shows, under the padding.
+    let (x, y) = (20., 85.);
+    let button = PointerButton::Primary;
+    ui.dispatch(InputEvent::PointerMove { x, y });
+    ui.dispatch(InputEvent::PointerDown { x, y, button });
+    ui.prepare_frame();
+    assert_eq!(ui.input.focused(), view.find("2"));
+    assert_eq!(offset.get(), 0.);
+    ui.dispatch(InputEvent::PointerUp { x, y, button });
+    assert_eq!(clicks.get(), 1);
 }
 
 /// A modal's first control, in a scroll view sized by its own `w`, focused by

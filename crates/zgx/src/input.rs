@@ -3796,7 +3796,10 @@ impl InputDispatcher {
                         && (self.state.borrow().keeping_focus.is_empty()
                             || !self.press_keeps_focus(scene, target, *x, *y))
                     {
-                        self.focus(scene, focus);
+                        // Where it is, as browsers do: scrolled to show all
+                        // of it, it would leave the pointer before the
+                        // release, which then clicks nothing.
+                        self.focus_in_place(scene, focus);
                     }
                 }
                 // Tab and Shift-Tab, and Control with them (AppKit's and
